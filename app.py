@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import math
+import re
 import secrets
 import tempfile
 import time
@@ -10,7 +11,6 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import datetime, timedelta, timezone
-from datetime import time as dtime
 from pathlib import Path
 
 import folium
@@ -38,8 +38,9 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # Pages
 PAGE_HOME, PAGE_DRAW, PAGE_CROP, PAGE_PHOTOS = "home", "draw", "crop", "photos"
 PAGE_RECORDS, PAGE_MAP = "records", "map"
-ADMIN_DASHBOARD, ADMIN_RECORDS, ADMIN_MAP = "Dashboard", "Records", "Map"
-STEPS = ["Login", "Polygon", "Crop & location", "Photos & submit"]
+ADMIN_DASHBOARD, ADMIN_RECORDS, ADMIN_USERS, ADMIN_MAP = "Dashboard", "Records", "Users", "Map"
+ROLE_FIELD, ROLE_ADMIN, ROLE_MASTER = "field", "admin", "master"
+ADMIN_ROLES = (ROLE_ADMIN, ROLE_MASTER)
 
 # Login and sessions
 COOKIE_NAME = "cropgt_session"
@@ -47,6 +48,13 @@ COOKIE_DAYS = 365
 MAX_FAILED_LOGINS = 5
 LOCK_MINUTES = 15
 SESSION_RECHECK_S = 30
+SESSION_TAKEOVER_MIN = 10   # a field login may replace a session idle this long
+USERNAME_PATTERN = r"[a-z0-9_]{3,30}"
+MIN_PASSWORD_LEN = 6
+RESET_PIN_HOURS = 3
+RESET_PIN_DIGITS = 6
+MAX_USER_NO = 99
+SESSION_TAKEOVER_MIN = 10   # a login may replace a session idle this long
 
 # Database and storage
 POOL_MIN_SIZE = 1
@@ -127,13 +135,6 @@ header[data-testid="stHeader"] { display: none; }
 .gt-header .gt-sub { font-size: 0.78rem; opacity: 0.9; }
 .gt-chip { background: rgba(255, 255, 255, 0.18); border: 1px solid rgba(255, 255, 255, 0.4);
   border-radius: 999px; padding: 4px 12px; font-size: 0.85rem; font-weight: 600; }
-.gt-steps { display: flex; gap: 6px; margin: 4px 0 10px; }
-.gt-step { flex: 1; text-align: center; font-size: 0.72rem; color: #64748b; font-weight: 600; }
-.gt-step b { display: block; margin: 0 auto 3px; width: 28px; height: 28px; line-height: 28px; border-radius: 50%;
-  background: #e2e8f0; color: #475569; }
-.gt-step.active { color: #065f46; }
-.gt-step.active b { background: #059669; color: #fff; box-shadow: 0 0 0 4px #a7f3d0; }
-.gt-step.done b { background: #a7f3d0; color: #065f46; }
 .gt-page-title { font-size: 1.15rem; font-weight: 800; color: #065f46; }
 .gt-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 0.8rem; color: #334155; margin: 2px 0 6px; }
 .gt-legend span { display: inline-flex; align-items: center; gap: 5px; }
@@ -174,14 +175,14 @@ MAP_DRAW_CSS = f"""
 SESSION_SQL = """
 update user_sessions s set last_seen = now()
 from app_users u
-where s.token_hash = %s and u.id = s.user_id and u.is_active
+where s.token_hash = %s and u.id = s.user_id and u.is_active and not u.is_pending
 returning u.id, u.username, u.display_name, u.user_no, u.role
 """
 
 LOGIN_SQL = """
-select id, username, display_name, user_no, role, is_active, locked_until,
+select id, username, display_name, user_no, role, is_active, is_pending, locked_until,
        (password_hash = crypt(%s, password_hash)) as ok
-from app_users where lower(username) = lower(%s)
+from app_users where username = %s
 """
 
 PREVIEW_SQL = """
@@ -212,9 +213,9 @@ left join lateral (
 
 INSERT_SQL = """
 insert into gt_surveys (plot_id, user_id, username, crop_name, rice_method, crop_stage, description,
-                        geom, photo1_path, photo2_path)
+                        geom, photo1_path, photo2_path, survey_date, survey_time)
 values (%(plot_id)s, %(user_id)s, %(username)s, %(crop)s, %(rice)s, %(stage)s, %(desc)s,
-        ST_SetSRID(ST_GeomFromText(%(wkt)s), 4326), %(p1)s, %(p2)s)
+        ST_SetSRID(ST_GeomFromText(%(wkt)s), 4326), %(p1)s, %(p2)s, %(sdate)s, %(stime)s)
 returning plot_id
 """
 
@@ -230,9 +231,10 @@ returning plot_id
 RECORDS_SQL = """
 select id::text as id, plot_id, crop_name, rice_method, crop_stage, district, taluk, village, village_code,
        description, area_ha, centroid_lat, centroid_lng, overlap_plot_ids,
-       photo1_path, photo2_path, photos_purged_at, version, created_at, updated_at, ST_AsText(geom) as wkt
+       photo1_path, photo2_path, photos_purged_at, version, created_at, updated_at, survey_date, survey_time,
+       ST_AsText(geom) as wkt
 from gt_surveys where user_id = %s and not is_deleted
-order by created_at desc
+order by survey_date desc, survey_time desc
 """
 
 ARCHIVE_SQL = """
@@ -244,24 +246,24 @@ returning plot_id
 PROGRESS_SQL = """
 select u.id, u.user_no, u.username, coalesce(u.display_name, u.username) as name, u.is_active,
        count(s.id) as plots, coalesce(sum(s.area_ha), 0) as area_ha,
-       count(s.id) filter (where s.created_at >= %(today)s) as today,
+       count(s.id) filter (where s.survey_date = %(today)s) as today,
        count(distinct s.crop_name) as crops, count(distinct s.village) as villages,
-       max(s.created_at) as last_survey
+       max(s.survey_date + s.survey_time) as last_survey
 from app_users u
 left join gt_surveys s on s.user_id = u.id and not s.is_deleted
-     and s.created_at >= %(start)s and s.created_at < %(end)s
-where u.role = 'field' and (%(all)s or u.id = any(%(ids)s))
+     and s.survey_date between %(d0)s and %(d1)s
+where u.role = 'field' and not u.is_pending and (%(all)s or u.id = any(%(ids)s))
 group by u.id
 order by plots desc, u.user_no
 """
 
 FILTER_WHERE = """
-s.created_at >= %(start)s and s.created_at < %(end)s
+s.survey_date between %(d0)s and %(d1)s
 and (%(all)s or s.user_id = any(%(ids)s))
 """
 
 DAILY_SQL = f"""
-select (s.created_at at time zone 'Asia/Kolkata')::date as day, count(*) as plots
+select s.survey_date as day, count(*) as plots
 from gt_surveys s where not s.is_deleted and {FILTER_WHERE} group by 1 order by 1
 """
 
@@ -272,11 +274,11 @@ from gt_surveys s where not s.is_deleted and {FILTER_WHERE} group by 1 order by 
 
 ADMIN_RECORDS_SQL = f"""
 select s.id::text as id, s.plot_id, s.username, s.crop_name, s.village, s.taluk, s.district, s.area_ha,
-       s.created_at, s.is_deleted, s.archived_at, s.photo1_path, s.photo2_path, s.photos_purged_at
+       s.survey_date, s.survey_time, s.is_deleted, s.archived_at, s.photo1_path, s.photo2_path, s.photos_purged_at
 from gt_surveys s
 where {FILTER_WHERE}
   and (%(status)s = 'all' or (%(status)s = 'archived') = s.is_deleted)
-order by s.created_at desc
+order by s.survey_date desc, s.survey_time desc
 limit {ADMIN_RECORDS_LIMIT}
 """
 
@@ -284,7 +286,7 @@ EXPORT_COLUMNS = """
 select s.id::text as record_id, s.plot_id, s.username, u.user_no, s.crop_name, s.rice_method, s.crop_stage,
        s.district, s.taluk, s.village, s.village_code, s.description, s.area_ha, s.perimeter_m,
        s.centroid_lat, s.centroid_lng, s.overlap_plot_ids, s.is_deleted as archived, s.archived_at,
-       s.photos_purged_at, s.photo1_path, s.photo2_path, s.created_at, s.updated_at,
+       s.photos_purged_at, s.photo1_path, s.photo2_path, s.survey_date, s.survey_time, s.created_at, s.updated_at,
        ST_AsBinary(s.geom) as wkb
 from gt_surveys s join app_users u on u.id = s.user_id
 """
@@ -307,7 +309,7 @@ def init_state():
         "page": PAGE_HOME, "admin_nav": ADMIN_DASHBOARD, "map_nonce": 0, "up_nonce": {1: 0, 2: 0},
         "edit_rec": None, "focus": None, "preview": None, "wiz": empty_wizard(), "reset_pending": False,
         "pending": [], "pending_tried_at": 0.0, "signed_urls": {}, "flash": [],
-        "export": None, "downloaded_ids": set(), "admin_tbl_nonce": 0,
+        "export": None, "downloaded_ids": set(), "admin_tbl_nonce": 0, "auth_view": "login", "new_pin": None,
     }
     for key, value in {**defaults, **FORM_DEFAULTS}.items():
         st.session_state.setdefault(key, value)
@@ -332,55 +334,137 @@ def load_session(token):
     return {**row, "token": token} if row else None
 
 
+def normalize_username(username):
+    return (username or "").strip().lower()
+
+
+def bump_failed(conn, user_id):
+    conn.execute(
+        """update app_users set
+             locked_until = case when failed_logins + 1 >= %s then now() + make_interval(mins => %s) else locked_until end,
+             failed_logins = case when failed_logins + 1 >= %s then 0 else failed_logins + 1 end
+           where id = %s""",
+        (MAX_FAILED_LOGINS, LOCK_MINUTES, MAX_FAILED_LOGINS, user_id),
+    )
+
+
+def locked_message(row):
+    if row["locked_until"] and row["locked_until"] > datetime.now(timezone.utc):
+        return f"Too many wrong attempts. Account locked until {row['locked_until'].astimezone(IST):%H:%M} IST."
+    return None
+
+
 def attempt_login(username, password):
     with get_pool().connection() as conn:
         row = conn.execute(LOGIN_SQL, (password, username)).fetchone()
-        if row is None or not row["is_active"]:
+        if row is None:
             return None, "Invalid username or password."
-        if row["locked_until"] and row["locked_until"] > datetime.now(timezone.utc):
-            until = row["locked_until"].astimezone(IST).strftime("%H:%M")
-            return None, f"Too many wrong passwords. Account locked until {until} IST."
+        if locked_message(row):
+            return None, locked_message(row)
         if not row["ok"]:
-            conn.execute(
-                """update app_users set
-                     locked_until = case when failed_logins + 1 >= %s then now() + make_interval(mins => %s) else locked_until end,
-                     failed_logins = case when failed_logins + 1 >= %s then 0 else failed_logins + 1 end
-                   where id = %s""",
-                (MAX_FAILED_LOGINS, LOCK_MINUTES, MAX_FAILED_LOGINS, row["id"]),
-            )
+            bump_failed(conn, row["id"])
             return None, "Invalid username or password."
+        if row["is_pending"]:
+            return None, "Your registration is waiting for admin approval."
+        if not row["is_active"]:
+            return None, "This account is inactive. Contact the admin."
         token = secrets.token_urlsafe(32)
-        claimed = conn.execute(
-            "insert into user_sessions (user_id, token_hash) values (%s, %s) on conflict (user_id) do nothing returning user_id",
-            (row["id"], token_hash(token)),
-        ).fetchone()
-        if claimed is None:
-            return None, ("This account is already logged in on another device. "
-                          "Log out there first, or ask the admin to release it.")
-        conn.execute("update app_users set failed_logins = 0, locked_until = null where id = %s", (row["id"],))
+        if row["role"] == ROLE_FIELD:  # one device per field user; an idle session may be replaced
+            conn.execute("select id from app_users where id = %s for update", (row["id"],))
+            conn.execute("delete from user_sessions where user_id = %s and last_seen < now() - make_interval(mins => %s)",
+                         (row["id"], SESSION_TAKEOVER_MIN))
+            busy = conn.execute("select count(*) as n from user_sessions where user_id = %s", (row["id"],)).fetchone()["n"]
+            if busy:
+                return None, ("This account is in use on another device. Log out there, or try again "
+                              f"{SESSION_TAKEOVER_MIN} minutes after it was last used.")
+        conn.execute("insert into user_sessions (user_id, token_hash) values (%s, %s)", (row["id"], token_hash(token)))
+        conn.execute("update app_users set failed_logins = 0, locked_until = null, last_login_at = now() where id = %s",
+                     (row["id"],))
     auth = {k: row[k] for k in ("id", "username", "display_name", "user_no", "role")}
     return {**auth, "token": token}, None
 
 
-def set_cookie(token):
-    with st.container(key="cookie_box"):
-        CookieController(key="cookie_ctl").set(
-            COOKIE_NAME, token, max_age=COOKIE_DAYS * 86400,
-            expires=datetime.now() + timedelta(days=COOKIE_DAYS), same_site="strict",
+def validate_new_account(username, password, confirm):
+    if not re.fullmatch(USERNAME_PATTERN, username):
+        return "Username: 3 to 30 characters, only letters, digits and _ ."
+    if len(password) < MIN_PASSWORD_LEN:
+        return f"Password must be at least {MIN_PASSWORD_LEN} characters."
+    if password != confirm:
+        return "The two passwords do not match."
+    return None
+
+
+def register_user(username, full_name, password):
+    try:
+        db_all(
+            """insert into app_users (username, password_hash, display_name, role, is_active, is_pending)
+               values (%s, crypt(%s, gen_salt('bf', 10)), %s, 'field', false, true) returning id""",
+            (username, password, full_name),
         )
+    except psycopg.errors.UniqueViolation:
+        return "This username is already taken. Choose another."
+    return None
+
+
+def reset_with_pin(username, pin, password):
+    with get_pool().connection() as conn:
+        row = conn.execute(
+            """select id, locked_until, reset_pin_expires > now() as pin_live,
+                      coalesce(reset_pin_hash = crypt(%s, reset_pin_hash), false) as pin_ok
+               from app_users where username = %s and is_active and not is_pending""",
+            (pin, username),
+        ).fetchone()
+        if row is None:
+            return "Invalid username or PIN."
+        if locked_message(row):
+            return locked_message(row)
+        if not row["pin_live"] or not row["pin_ok"]:
+            bump_failed(conn, row["id"])
+            return "Invalid or expired PIN. Ask the admin for a new one."
+        conn.execute(
+            """update app_users set password_hash = crypt(%s, gen_salt('bf', 10)), reset_pin_hash = null,
+                 reset_pin_expires = null, failed_logins = 0, locked_until = null where id = %s""",
+            (password, row["id"]),
+        )
+        conn.execute("delete from user_sessions where user_id = %s", (row["id"],))
+    return None
+
+
+def cookie_secure():
+    return str(st.context.url or "").startswith("https")
+
+
+def write_cookie(value, max_age, expires):
+    with cookie_box:
+        try:
+            CookieController(key="cookie_ctl").set(COOKIE_NAME, value, max_age=max_age, expires=expires,
+                                                   same_site="lax", secure=cookie_secure())
+        except TypeError:
+            pass  # the helper's local copy can be empty; the browser cookie is already written
+
+
+def set_cookie(token):
+    write_cookie(token, COOKIE_DAYS * 86400, datetime.now() + timedelta(days=COOKIE_DAYS))
 
 
 def clear_cookie():
-    with st.container(key="cookie_box"):
-        CookieController(key="cookie_ctl").set(
-            COOKIE_NAME, "", max_age=0, expires=datetime.now() - timedelta(days=1), same_site="strict",
-        )
+    write_cookie("", 0, datetime.now() - timedelta(days=1))
+
+
+def read_cookie():
+    token = st.context.cookies.get(COOKIE_NAME)
+    if isinstance(token, str) and token:
+        return token
+    with cookie_box:  # fallback: ask the browser directly (answers on the next rerun)
+        cookies = CookieController(key="cookie_ctl").getAll()
+    token = cookies.get(COOKIE_NAME) if isinstance(cookies, dict) else None
+    return token if isinstance(token, str) and token else None
 
 
 def render_header(auth=None):
     chip = ""
     if auth:
-        tag = f"User {auth['user_no']:02d}" if auth["user_no"] else auth["role"].title()
+        tag = {ROLE_MASTER: "Master admin", ROLE_ADMIN: "Admin"}.get(auth["role"]) or f"User {auth['user_no']:02d}"
         chip = f"<span class='gt-chip'>{auth['display_name'] or auth['username']} | {tag}</span>"
     st.markdown(
         f"<div class='gt-header'><div><div class='gt-title'>{APP_TITLE}</div>"
@@ -389,23 +473,90 @@ def render_header(auth=None):
     )
 
 
+def set_auth_view(view):
+    st.session_state.auth_view = view
+
+
+def render_register():
+    with st.form("register_form"):
+        st.markdown("<div class='gt-card-title'>Register</div>", unsafe_allow_html=True)
+        username = st.text_input("Username (small letters, digits, _)", autocomplete="off")
+        full_name = st.text_input("Full name")
+        password = st.text_input(f"Password (min {MIN_PASSWORD_LEN} characters)", type="password")
+        confirm = st.text_input("Confirm password", type="password")
+        submitted = st.form_submit_button("Register", type="primary", width="stretch", icon=":material/person_add:")
+    st.button("Back to login", on_click=set_auth_view, args=("login",), type="tertiary", icon=":material/arrow_back:")
+    if submitted:
+        username = normalize_username(username)
+        error = validate_new_account(username, password, confirm) or (None if full_name.strip() else "Enter your full name.")
+        if not error:
+            try:
+                error = register_user(username, full_name.strip(), password)
+            except NETWORK_ERRORS:
+                error = "Cannot reach the database. Check the network and try again."
+        if error:
+            st.error(error)
+        else:
+            st.session_state.auth_view = "login"
+            flash("success", f"Registered as {username}. You can log in after the admin approves your account.")
+            st.rerun()
+    st.stop()
+
+
+def render_reset():
+    with st.form("reset_form"):
+        st.markdown("<div class='gt-card-title'>Reset password</div>", unsafe_allow_html=True)
+        st.caption(f"Ask the admin for a reset PIN. It works once and expires after {RESET_PIN_HOURS} hours.")
+        username = st.text_input("Username", autocomplete="username")
+        pin = st.text_input("Reset PIN", max_chars=RESET_PIN_DIGITS)
+        password = st.text_input(f"New password (min {MIN_PASSWORD_LEN} characters)", type="password")
+        confirm = st.text_input("Confirm new password", type="password")
+        submitted = st.form_submit_button("Set new password", type="primary", width="stretch", icon=":material/key:")
+    st.button("Back to login", on_click=set_auth_view, args=("login",), type="tertiary", icon=":material/arrow_back:")
+    if submitted:
+        username = normalize_username(username)
+        error = validate_new_account(username or "xxx", password, confirm) if username else "Enter your username."
+        if not error and not pin.strip():
+            error = "Enter the reset PIN."
+        if not error:
+            try:
+                error = reset_with_pin(username, pin.strip(), password)
+            except NETWORK_ERRORS:
+                error = "Cannot reach the database. Check the network and try again."
+        if error:
+            st.error(error)
+        else:
+            st.session_state.auth_view = "login"
+            flash("success", "Password changed. Log in with your new password.")
+            st.rerun()
+    st.stop()
+
+
 def render_login():
     box = st.empty()
     with box.container():
         render_header()
-        render_steps(1)
         show_flash()
+        if st.session_state.auth_view == "register":
+            render_register()
+        if st.session_state.auth_view == "reset":
+            render_reset()
         with st.form("login_form"):
             username = st.text_input("Username", autocomplete="username")
             password = st.text_input("Password", type="password", autocomplete="current-password")
             submitted = st.form_submit_button("Log in", type="primary", width="stretch", icon=":material/login:")
+        with st.container(horizontal=True):
+            st.button("Register", on_click=set_auth_view, args=("register",), type="tertiary",
+                      icon=":material/person_add:")
+            st.button("Forgot password", on_click=set_auth_view, args=("reset",), type="tertiary",
+                      icon=":material/lock_reset:")
     if not submitted:
         st.stop()
     if not username.strip() or not password:
         st.error("Enter both username and password.")
         st.stop()
     try:
-        auth, msg = attempt_login(username.strip(), password)
+        auth, msg = attempt_login(normalize_username(username), password)
     except NETWORK_ERRORS:
         st.error("Cannot reach the database. Check the network and try again.")
         st.stop()
@@ -425,8 +576,8 @@ def login_gate():
     auth = st.session_state.auth
     try:
         if auth is None and not st.session_state.logged_out:
-            token = st.context.cookies.get(COOKIE_NAME)
-            if isinstance(token, str) and token:
+            token = read_cookie()
+            if token:
                 auth = load_session(token)
                 st.session_state.auth = auth
                 st.session_state.session_checked_at = time.time()
@@ -498,6 +649,11 @@ def get_bucket():
 def db_all(sql, params=None):
     with get_pool().connection() as conn:
         return conn.execute(sql, params).fetchall()
+
+
+def db_exec(sql, params=None):
+    with get_pool().connection() as conn:
+        return conn.execute(sql, params).rowcount
 
 
 def db_one(sql, params=None):
@@ -638,6 +794,7 @@ def save_new(auth, item):
                 "plot_id": plot_id, "user_id": auth["id"], "username": auth["username"], "crop": item["crop"],
                 "rice": item["rice"], "stage": item["stage"], "desc": item["desc"], "wkt": item["wkt"],
                 "p1": paths[1], "p2": paths[2],
+                "sdate": item["stamp_time"].date(), "stime": item["stamp_time"].time().replace(microsecond=0),
             })
         return plot_id
     except Exception:
@@ -915,25 +1072,21 @@ def render_map(auth, can_draw, stored_wkt=None):
 
 
 # Shared page parts
-def render_steps(current):
-    parts = []
-    for i, name in enumerate(STEPS, start=1):
-        cls = "done" if i < current else "active" if i == current else ""
-        parts.append(f"<div class='gt-step {cls}'><b>{i}</b>{name}</div>")
-    st.markdown(f"<div class='gt-steps'>{''.join(parts)}</div>", unsafe_allow_html=True)
-
-
 def render_page_title(title, home_label="Home"):
     with st.container(horizontal=True, vertical_alignment="center"):
         st.button(home_label, on_click=go_home, icon=":material/home:", type="tertiary")
         st.markdown(f"<div class='gt-page-title'>{title}</div>", unsafe_allow_html=True)
 
 
-def render_area_metrics(preview):
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Area (ha)", f"{preview['area_ha']:.2f}")
-    c2.metric("Acres", f"{preview['area_ha'] * HA_TO_ACRES:.2f}")
-    c3.metric("Perimeter (m)", f"{preview['perimeter_m']:.0f}")
+def info_line(preview):
+    return (f"{preview['area_ha']:.2f} ha · {preview['area_ha'] * HA_TO_ACRES:.2f} ac · {preview['perimeter_m']:.0f} m · "
+            f"{place_text(preview)} · {preview['lat']:.6f}, {preview['lng']:.6f}")
+
+
+def survey_text(rec):
+    if rec.get("survey_date") is None:
+        return "Survey time not recorded"
+    return f"Survey {rec['survey_date']:%Y-%m-%d} {rec['survey_time']:%H:%M:%S} IST"
 
 
 def render_pending_banner():
@@ -973,7 +1126,6 @@ def current_polygon(map_out):
 def page_draw(auth):
     rec = st.session_state.edit_rec
     render_header(auth)
-    render_steps(2)
     render_page_title(f"Edit {rec['plot_id']}: polygon" if rec else "Draw the field boundary", "Cancel")
     st.markdown("<div class='gt-hint'>Tap the pentagon tool, tap each field corner, then tap the first pin "
                 "(or Finish) to close the polygon.</div>", unsafe_allow_html=True)
@@ -991,14 +1143,12 @@ def page_draw(auth):
         except NETWORK_ERRORS:
             st.error("Cannot reach the database to check the polygon. Try again when the signal improves.")
     if preview:
-        with st.container(border=True):
-            st.caption("Saved polygon (unchanged)" if rec and new_geom is None else "Your polygon")
-            render_area_metrics(preview)
-            st.markdown(f"<span class='gt-badge blue'>{place_text(preview)}</span>", unsafe_allow_html=True)
-            if preview["area_ha"] > MAX_AREA_HA:
-                st.error(f"Larger than {MAX_AREA_HA:g} ha. Press Redraw and draw a smaller field.")
-            if preview["overlaps"]:
-                st.warning(f"Overlaps existing plot(s): {', '.join(preview['overlaps'])}")
+        prefix = "Saved polygon: " if rec and new_geom is None else ""
+        st.caption(prefix + info_line(preview))
+        if preview["area_ha"] > MAX_AREA_HA:
+            st.error(f"Larger than {MAX_AREA_HA:g} ha. Press Redraw and draw a smaller field.")
+        if preview["overlaps"]:
+            st.warning(f"Overlaps existing plot(s): {', '.join(preview['overlaps'])}")
 
     ok = preview is not None and preview["area_ha"] <= MAX_AREA_HA
     with st.container(horizontal=True):
@@ -1016,19 +1166,11 @@ def page_crop(auth):
         go(PAGE_DRAW)
         st.rerun()
     render_header(auth)
-    render_steps(3)
     render_page_title(f"Edit {rec['plot_id']}: crop and location" if rec else "Crop and location", "Cancel")
-    with st.container(border=True):
-        st.markdown("<div class='gt-card-title'>Location (automatic)</div>", unsafe_allow_html=True)
-        c1, c2, c3 = st.columns(3)
-        c1.text_input("District", preview["district"] or "Not found", disabled=True)
-        c2.text_input("Taluk", preview["taluk"] or "Not found", disabled=True)
-        c3.text_input("Village", f"{preview['village']} ({preview['village_code']})" if preview["village"] else "Not found",
-                      disabled=True)
-        st.markdown(f"<span class='gt-badge'>Centroid {preview['lat']:.6f}, {preview['lng']:.6f}</span>"
-                    f"<span class='gt-badge blue'>{preview['area_ha']:.2f} ha</span>", unsafe_allow_html=True)
-        if preview["overlaps"]:
-            st.warning(f"Overlaps existing plot(s): {', '.join(preview['overlaps'])}")
+    code = f" ({preview['village_code']})" if preview["village"] else ""
+    st.caption(info_line(preview) + code)
+    if preview["overlaps"]:
+        st.warning(f"Overlaps existing plot(s): {', '.join(preview['overlaps'])}")
     with st.container(border=True):
         st.markdown("<div class='gt-card-title'>Crop details</div>", unsafe_allow_html=True)
         st.selectbox("Crop type *", CROP_OPTIONS, index=None, placeholder="Select crop", key="f_crop",
@@ -1062,15 +1204,10 @@ def page_photos(auth):
         go(PAGE_CROP if preview else PAGE_DRAW)
         st.rerun()
     render_header(auth)
-    render_steps(4)
     render_page_title(f"Edit {rec['plot_id']}: photos" if rec else "Photos and submit", "Cancel")
 
-    with st.container(border=True):
-        st.markdown("<div class='gt-card-title'>Summary</div>", unsafe_allow_html=True)
-        rice = f" ({st.session_state.f_rice})" if crop == "Paddy" else ""
-        st.markdown(f"<span class='gt-badge'>{crop}{rice}</span><span class='gt-badge grey'>{st.session_state.f_stage}</span>"
-                    f"<span class='gt-badge blue'>{preview['area_ha']:.2f} ha</span>"
-                    f"<span class='gt-badge blue'>{place_text(preview)}</span>", unsafe_allow_html=True)
+    rice = f" ({st.session_state.f_rice})" if crop == "Paddy" else ""
+    st.caption(f"{crop}{rice} · {st.session_state.f_stage} · {info_line(preview)}")
 
     year = datetime.now(IST).year
     plot_label = rec["plot_id"] if rec else f"GT-{year}-{auth['user_no']:02d}-XXXXX"
@@ -1160,7 +1297,7 @@ def render_record_card(auth, rec, urls):
         if rec["overlap_plot_ids"]:
             badges += f"<span class='gt-badge warn'>Overlaps {', '.join(rec['overlap_plot_ids'])}</span>"
         top.markdown(f"<div class='gt-card-title'>{rec['plot_id']}</div>{badges}", unsafe_allow_html=True)
-        top.caption(f"{place_text(rec)} | {rec['created_at'].astimezone(IST):%Y-%m-%d %H:%M} IST")
+        top.caption(f"{place_text(rec)} | {survey_text(rec)}")
         area.markdown(f"**{rec['area_ha']:.2f} ha**")
         area.caption(f"{rec['area_ha'] * HA_TO_ACRES:.2f} ac")
         if rec["photos_purged_at"] and not (rec["photo1_path"] or rec["photo2_path"]):
@@ -1192,7 +1329,7 @@ def render_record_card(auth, rec, urls):
 
 def page_map(auth):
     render_header(auth)
-    if auth["role"] == "admin":
+    if auth["role"] in ADMIN_ROLES:
         render_admin_nav()
     else:
         with st.container(horizontal=True):
@@ -1204,7 +1341,7 @@ def page_map(auth):
 # Admin: dashboard, records, exports
 def admin_filters(key):
     users = db_all("select id, user_no, username, coalesce(display_name, username) as name from app_users "
-                   "where role = 'field' order by user_no")
+                   "where role = 'field' and not is_pending order by user_no")
     names = {u["id"]: f"{u['user_no']:02d} {u['name']}" for u in users}
     today = datetime.now(IST).date()
     f1, f2 = st.columns([1, 2])
@@ -1214,11 +1351,7 @@ def admin_filters(key):
     if not isinstance(period, (tuple, list)) or len(period) != 2:
         st.info("Select both a start and an end date.")
         return None, None
-    params = {
-        "start": datetime.combine(period[0], dtime.min, IST),
-        "end": datetime.combine(period[1] + timedelta(days=1), dtime.min, IST),
-        "all": not picked, "ids": picked or [0], "today": datetime.combine(today, dtime.min, IST),
-    }
+    params = {"d0": period[0], "d1": period[1], "all": not picked, "ids": picked or [0], "today": today}
     return params, period
 
 
@@ -1246,7 +1379,7 @@ def page_dashboard(auth):
             st.info("No field users yet.")
         else:
             progress["last_survey"] = progress["last_survey"].map(
-                lambda t: t.astimezone(IST).strftime("%Y-%m-%d %H:%M") if pd.notna(t) else "None")
+                lambda t: t.strftime("%Y-%m-%d %H:%M") if pd.notna(t) else "None")
             progress["user"] = progress["user_no"].map(lambda n: f"{n:02d}") + " " + progress["name"]
             st.dataframe(
                 progress[["user", "plots", "area_ha", "today", "crops", "villages", "last_survey", "is_active"]],
@@ -1277,7 +1410,7 @@ def page_dashboard(auth):
 
     with st.container(border=True):
         st.markdown("<div class='gt-card-title'>Downloads (active surveys, current filters)</div>", unsafe_allow_html=True)
-        sig = ("dash", params["start"], params["end"], params["all"], tuple(params["ids"]))
+        sig = ("dash", params["d0"], params["d1"], params["all"], tuple(params["ids"]))
         render_export_buttons(sig, f"cropgt_{period[0]:%Y%m%d}_{period[1]:%Y%m%d}",
                               lambda: db_all(EXPORT_FILTER_SQL, params))
 
@@ -1291,6 +1424,8 @@ def build_gpkg(rows):
             for u, p, path in zip(df["username"], df["plot_id"], df[f"photo{slot}_path"])
         ]
     df["overlap_plot_ids"] = df["overlap_plot_ids"].map(lambda v: ", ".join(v) if v else None)
+    df["survey_date"] = df["survey_date"].map(lambda d: d.isoformat() if pd.notna(d) else None)
+    df["survey_time"] = df["survey_time"].map(lambda t: t.strftime("%H:%M:%S") if pd.notna(t) else None)
     for col in ("created_at", "updated_at", "archived_at", "photos_purged_at"):
         df[col] = df[col].map(lambda t: t.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S") if pd.notna(t) else None)
     gdf = gpd.GeoDataFrame(df, geometry=geoms, crs="EPSG:4326")
@@ -1437,17 +1572,17 @@ def page_admin_records(auth):
         "Removed " + p.astimezone(IST).strftime("%Y-%m-%d") if pd.notna(p) else ("Yes" if (a or b) else "No")
         for p, a, b in zip(df["photos_purged_at"], df["photo1_path"], df["photo2_path"])
     ]
-    df["created"] = df["created_at"].map(lambda t: t.astimezone(IST).strftime("%Y-%m-%d %H:%M"))
+    df["survey"] = [f"{r['survey_date']:%Y-%m-%d} {r['survey_time']:%H:%M}" if r["survey_date"] else "" for r in rows]
     df["place"] = [place_text(r) for r in rows]
     if len(rows) >= ADMIN_RECORDS_LIMIT:
         st.caption(f"Showing the latest {ADMIN_RECORDS_LIMIT} records. Narrow the filters to see older ones.")
     event = st.dataframe(
-        df[["plot_id", "username", "crop_name", "place", "area_ha", "created", "status", "photos"]],
+        df[["plot_id", "username", "crop_name", "place", "area_ha", "survey", "status", "photos"]],
         hide_index=True, width="stretch", on_select="rerun", selection_mode="multi-row",
         key=f"adm_tbl_{st.session_state.admin_tbl_nonce}",
         column_config={"plot_id": "Plot ID", "username": "User", "crop_name": "Crop", "place": "Village, taluk, district",
                        "area_ha": st.column_config.NumberColumn("Area (ha)", format="%.2f"),
-                       "created": "Created (IST)", "status": "Status", "photos": "Photos"},
+                       "survey": "Survey (IST)", "status": "Status", "photos": "Photos"},
     )
     selected = [rows[i]["id"] for i in event.selection.rows]
     st.caption(f"{len(selected)} record(s) selected. Tick rows in the table to act on them.")
@@ -1484,10 +1619,214 @@ def finish_admin_action(msg, failed):
     st.session_state.admin_tbl_nonce += 1
     st.rerun()
 
+# Admin: users
+USERS_SQL = """
+select u.id, u.username, coalesce(u.display_name, '') as display_name, u.user_no, u.role, u.is_active, u.is_pending,
+       u.created_at, u.last_login_at, u.locked_until, u.reset_pin_expires,
+       (select count(*) from user_sessions s where s.user_id = u.id) as sessions
+from app_users u
+order by u.is_pending desc, case u.role when 'master' then 0 when 'admin' then 1 else 2 end, u.user_no nulls last, u.username
+"""
+
+
+def can_manage(actor, target):
+    if target["id"] == actor["id"] or target["role"] == ROLE_MASTER:
+        return False
+    if actor["role"] == ROLE_MASTER:
+        return True
+    return actor["role"] == ROLE_ADMIN and target["role"] == ROLE_FIELD
+
+
+def next_free_user_no():
+    row = db_one(f"select min(n) as n from generate_series(1, {MAX_USER_NO}) n "
+                 "where n not in (select user_no from app_users where user_no is not null)")
+    return row["n"]
+
+
+def fresh_target(user_id):
+    return db_one("select id, username, role, user_no, is_pending from app_users where id = %s", (user_id,))
+
+
+def user_action(actor, user_id, sql, params, done_msg, allow_zero=False):
+    # Re-checks permission against the database before every change
+    target = fresh_target(user_id)
+    if target is None or not can_manage(actor, target):
+        flash("error", "You are not allowed to change this account.")
+        return False
+    try:
+        changed = db_exec(sql, params)
+    except psycopg.errors.UniqueViolation:
+        flash("error", "That user number is already in use.")
+        return False
+    except psycopg.Error as err:
+        flash("error", f"Not changed: {err.diag.message_primary or err}")
+        return False
+    if not changed and not allow_zero:
+        flash("warning", "Nothing changed: the account was already updated by someone else.")
+        return False
+    flash("success", done_msg.format(username=target["username"]))
+    return True
+
+
+def status_text(u):
+    if u["is_pending"]:
+        return "Pending"
+    if not u["is_active"]:
+        return "Inactive"
+    if u["locked_until"] and u["locked_until"] > datetime.now(timezone.utc):
+        return "Locked"
+    return "Active"
+
+
+def page_users(auth):
+    render_header(auth)
+    render_admin_nav()
+    show_flash()
+    if st.session_state.new_pin:
+        username, pin, until = st.session_state.new_pin
+        st.success(f"Reset PIN for {username}: {pin}  (valid until {until:%H:%M} IST, single use). "
+                   "Share it with the user now; it is not shown again.")
+        st.session_state.new_pin = None
+    users = db_all(USERS_SQL)
+    pending = [u for u in users if u["is_pending"]]
+
+    with st.container(border=True):
+        st.markdown(f"<div class='gt-card-title'>Pending registrations ({len(pending)})</div>", unsafe_allow_html=True)
+        if not pending:
+            st.caption("No registrations waiting.")
+        suggested = next_free_user_no()
+        for u in pending:
+            with st.container(border=True):
+                st.markdown(f"**{u['username']}** | {u['display_name']} | registered "
+                            f"{u['created_at'].astimezone(IST):%Y-%m-%d %H:%M}")
+                with st.container(horizontal=True, vertical_alignment="bottom"):
+                    number = st.number_input("User number", 1, MAX_USER_NO, suggested or 1, key=f"no_{u['id']}")
+                    if st.button("Approve", key=f"ok_{u['id']}", type="primary", icon=":material/check:"):
+                        user_action(auth, u["id"],
+                                    """update app_users set is_pending = false, is_active = true, user_no = %s,
+                                         approved_at = now(), approved_by = %s where id = %s and is_pending""",
+                                    (int(number), auth["id"], u["id"]), "{username} approved.")
+                        st.rerun()
+                    if st.button("Reject", key=f"rej_{u['id']}", icon=":material/close:"):
+                        user_action(auth, u["id"], "delete from app_users where id = %s and is_pending",
+                                    (u["id"],), "Registration of {username} removed.")
+                        st.rerun()
+
+    with st.container(border=True):
+        st.markdown("<div class='gt-card-title'>All users</div>", unsafe_allow_html=True)
+        table = pd.DataFrame([{
+            "Username": u["username"], "Name": u["display_name"],
+            "No.": f"{u['user_no']:02d}" if u["user_no"] else "",
+            "Role": {ROLE_MASTER: "Master admin", ROLE_ADMIN: "Admin"}.get(u["role"], "Field"),
+            "Status": status_text(u), "Logged-in devices": u["sessions"],
+            "Last login (IST)": u["last_login_at"].astimezone(IST).strftime("%Y-%m-%d %H:%M") if u["last_login_at"] else "",
+        } for u in users if not u["is_pending"]])
+        st.dataframe(table, hide_index=True, width="stretch")
+        if st.button("Log out all field users", icon=":material/logout:"):
+            n = len(db_all("delete from user_sessions s using app_users u where u.id = s.user_id and u.role = 'field' "
+                           "returning s.id"))
+            flash("success", f"{n} field user session(s) ended.")
+            st.rerun()
+
+    manageable = [u for u in users if not u["is_pending"] and can_manage(auth, u)]
+    with st.container(border=True):
+        st.markdown("<div class='gt-card-title'>Manage a user</div>", unsafe_allow_html=True)
+        if not manageable:
+            st.caption("No accounts you can manage.")
+        else:
+            by_id = {u["id"]: u for u in manageable}
+            uid = st.selectbox("User", list(by_id), key="mgr_user",
+                               format_func=lambda i: f"{by_id[i]['username']} ({status_text(by_id[i])})")
+            render_user_actions(auth, by_id[uid])
+
+    with st.container(border=True):
+        st.markdown("<div class='gt-card-title'>Add a field user</div>", unsafe_allow_html=True)
+        with st.form("add_user_form", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            username = c1.text_input("Username")
+            full_name = c2.text_input("Full name")
+            c3, c4 = st.columns(2)
+            number = c3.number_input("User number", 1, MAX_USER_NO, next_free_user_no() or 1)
+            password = c4.text_input(f"Initial password (min {MIN_PASSWORD_LEN})", type="password")
+            added = st.form_submit_button("Add user", type="primary", icon=":material/person_add:")
+        if added:
+            username = normalize_username(username)
+            error = validate_new_account(username, password, password) or (None if full_name.strip() else "Enter the full name.")
+            if error:
+                st.error(error)
+            else:
+                try:
+                    db_all("""insert into app_users (username, password_hash, display_name, user_no, role, is_active,
+                                is_pending, created_by, approved_at, approved_by)
+                              values (%s, crypt(%s, gen_salt('bf', 10)), %s, %s, 'field', true, false, %s, now(), %s)
+                              returning id""",
+                           (username, password, full_name.strip(), int(number), auth["id"], auth["id"]))
+                    flash("success", f"{username} added as user {int(number):02d}.")
+                    st.rerun()
+                except psycopg.errors.UniqueViolation:
+                    st.error("That username or user number is already in use.")
+
+
+def render_user_actions(actor, u):
+    uid = u["id"]
+    st.caption(f"{u['username']} | {u['display_name']} | role {u['role']} | user no. "
+               f"{u['user_no'] or '-'} | {status_text(u)} | {u['sessions']} logged-in device(s)")
+    with st.container(horizontal=True):
+        if u["is_active"]:
+            if st.button("Deactivate", key="act_off", icon=":material/block:"):
+                if user_action(actor, uid, "update app_users set is_active = false where id = %s", (uid,),
+                               "{username} deactivated."):
+                    db_all("delete from user_sessions where user_id = %s returning id", (uid,))
+                st.rerun()
+        elif st.button("Activate", key="act_on", icon=":material/check_circle:"):
+            user_action(actor, uid, "update app_users set is_active = true where id = %s", (uid,), "{username} activated.")
+            st.rerun()
+        if st.button("Force logout", key="act_logout", icon=":material/logout:"):
+            user_action(actor, uid, "delete from user_sessions where user_id = %s", (uid,),
+                        "{username} logged out on all devices.", allow_zero=True)
+            st.rerun()
+        if st.button("Unlock", key="act_unlock", icon=":material/lock_open:"):
+            user_action(actor, uid, "update app_users set failed_logins = 0, locked_until = null where id = %s", (uid,),
+                        "{username} unlocked.")
+            st.rerun()
+        if st.button("Generate reset PIN", key="act_pin", icon=":material/key:"):
+            pin = f"{secrets.randbelow(10 ** RESET_PIN_DIGITS):0{RESET_PIN_DIGITS}d}"
+            until = datetime.now(IST) + timedelta(hours=RESET_PIN_HOURS)
+            if user_action(actor, uid, """update app_users set reset_pin_hash = crypt(%s, gen_salt('bf', 10)),
+                                            reset_pin_expires = now() + make_interval(hours => %s) where id = %s""",
+                           (pin, RESET_PIN_HOURS, uid), "Reset PIN created for {username}."):
+                st.session_state.new_pin = (u["username"], pin, until)
+            st.rerun()
+
+    with st.form(f"edit_user_{uid}"):
+        c1, c2 = st.columns(2)
+        name = c1.text_input("Full name", u["display_name"])
+        number = c2.number_input("User number (changes future Plot IDs only)", 1, MAX_USER_NO, u["user_no"])
+        saved = st.form_submit_button("Save name and number", icon=":material/save:")
+    if saved:
+        user_action(actor, uid, "update app_users set display_name = %s, user_no = %s where id = %s",
+                    (name.strip(), int(number) if number else None, uid), "{username} updated.")
+        st.rerun()
+
+    if actor["role"] == ROLE_MASTER:
+        if u["role"] == ROLE_FIELD:
+            if st.button("Make admin", key="role_admin", icon=":material/shield_person:"):
+                user_action(actor, uid, "update app_users set role = 'admin' where id = %s", (uid,),
+                            "{username} is now an admin.")
+                st.rerun()
+        elif u["role"] == ROLE_ADMIN:
+            if st.button("Change to field user", key="role_field", icon=":material/person:"):
+                if u["user_no"] is None:
+                    flash("error", "Give this account a user number first (Save name and number).")
+                else:
+                    user_action(actor, uid, "update app_users set role = 'field' where id = %s", (uid,),
+                                "{username} is now a field user.")
+                st.rerun()
+
 
 def render_admin_nav():
     with st.container(horizontal=True, vertical_alignment="center"):
-        st.segmented_control("View", [ADMIN_DASHBOARD, ADMIN_RECORDS, ADMIN_MAP], key="admin_nav", required=True,
+        st.segmented_control("View", [ADMIN_DASHBOARD, ADMIN_RECORDS, ADMIN_USERS, ADMIN_MAP], key="admin_nav", required=True,
                              label_visibility="collapsed")
         st.button("Refresh", on_click=refresh_data, icon=":material/refresh:")
         st.button("Log out", on_click=request_logout, icon=":material/logout:")
@@ -1497,6 +1836,7 @@ def render_admin_nav():
 st.set_page_config(page_title=APP_TITLE, page_icon=":material/agriculture:", layout="centered",
                    initial_sidebar_state="collapsed")
 st.markdown(APP_CSS, unsafe_allow_html=True)
+cookie_box = st.container(key="cookie_box")  # hidden holder for the cookie helper
 register_heif_opener()
 init_state()
 apply_pending_reset()
@@ -1505,8 +1845,9 @@ run_logout()
 retry_pending(auth)
 
 try:
-    if auth["role"] == "admin":
-        admin_pages = {ADMIN_DASHBOARD: page_dashboard, ADMIN_RECORDS: page_admin_records, ADMIN_MAP: page_map}
+    if auth["role"] in ADMIN_ROLES:
+        admin_pages = {ADMIN_DASHBOARD: page_dashboard, ADMIN_RECORDS: page_admin_records, ADMIN_USERS: page_users,
+                       ADMIN_MAP: page_map}
         admin_pages[st.session_state.admin_nav](auth)
     else:
         field_pages = {PAGE_HOME: page_home, PAGE_DRAW: page_draw, PAGE_CROP: page_crop, PAGE_PHOTOS: page_photos,
