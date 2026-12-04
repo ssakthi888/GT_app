@@ -23,6 +23,7 @@ import shapely
 import streamlit as st
 from folium.plugins import Draw, LocateControl
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+from PIL.ExifTags import IFD
 from pillow_heif import register_heif_opener
 from psycopg.rows import dict_row
 from shapely.geometry import mapping, shape
@@ -38,7 +39,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # Pages
 PAGE_HOME, PAGE_DRAW, PAGE_CROP, PAGE_PHOTOS = "home", "draw", "crop", "photos"
 PAGE_RECORDS, PAGE_MAP = "records", "map"
-ADMIN_DASHBOARD, ADMIN_RECORDS, ADMIN_USERS, ADMIN_MAP = "Dashboard", "Records", "Users", "Map"
+ADMIN_DASHBOARD, ADMIN_REVIEW, ADMIN_RECORDS = "Dashboard", "Review", "Records"
+ADMIN_USERS, ADMIN_CROPS, ADMIN_MAP = "Users", "Crops", "Map"
 ROLE_FIELD, ROLE_ADMIN, ROLE_MASTER = "field", "admin", "master"
 ADMIN_ROLES = (ROLE_ADMIN, ROLE_MASTER)
 
@@ -54,7 +56,6 @@ MIN_PASSWORD_LEN = 6
 RESET_PIN_HOURS = 3
 RESET_PIN_DIGITS = 6
 MAX_USER_NO = 99
-SESSION_TAKEOVER_MIN = 10   # a login may replace a session idle this long
 
 # Database and storage
 POOL_MIN_SIZE = 1
@@ -66,24 +67,23 @@ SIGNED_URL_TTL_S = 3600
 SIGNED_URL_REUSE_S = 3000
 PENDING_RETRY_S = 60
 STORAGE_BATCH = 50          # records per storage delete call
+STORAGE_LIMIT_MB = 1024     # Supabase free plan file storage (change when moving to B2)
+STORAGE_WARN_FRACTION = 0.9
 
 # Survey rules
 MAX_AREA_HA = 25.0
 HA_TO_ACRES = 2.47105
-CROP_OPTIONS = [
-    "Paddy", "Sugarcane", "Cotton", "Maize", "Coconut", "Banana", "Groundnut",
-    "Turmeric", "Sorghum / Millets", "Pulses", "Vegetables", "Fallow / Barren", "Other",
-]
-RICE_METHODS = ["Transplanted", "DSR"]
-STAGE_OPTIONS = ["Sowing", "Transplanting Stage", "Vegetative", "Flowering", "Maturity", "Harvested"]
-DEFAULT_STAGE = "Vegetative"
+OTHER_CROP = "Other"      # free-text crop option shown after the admin list
+CATALOG_TTL_S = 60
 
 # Photos
 PHOTO_TYPES = ["jpg", "jpeg", "png", "heic", "heif"]
-PHOTO_MAX_MB = 15
-PHOTO_MAX_EDGE = 2560
-PREVIEW_MAX_EDGE = 1000     # stamp preview on page 4 is drawn on a smaller copy
+PHOTO_MAX_MB = 25
+PHOTO_MAX_EDGE = 5120       # full photo; smaller originals are kept at their own size
+PREVIEW_MAX_EDGE = 1000     # stored preview copy and the stamp preview on page 4
 PHOTO_JPEG_QUALITY = 90
+PREVIEW_JPEG_QUALITY = 82
+EXIF_SOFTWARE = "CropGT Survey"
 STAMP_FONT_RATIO = 0.022    # font height as a fraction of image width
 STAMP_MIN_FONT = 16
 
@@ -120,7 +120,8 @@ DOWNLOAD_TIMEOUT_S = 300
 # Errors treated as network problems (new surveys go to the pending queue)
 NETWORK_ERRORS = (psycopg.OperationalError, psycopg_pool.PoolTimeout, httpx.TransportError)
 
-FORM_DEFAULTS = {"f_crop": None, "f_crop_other": "", "f_rice": "Transplanted", "f_stage": DEFAULT_STAGE, "f_desc": ""}
+FORM_DEFAULTS = {"f_crop": None, "f_crop_other": "", "f_method": None, "f_stage": None, "f_desc": ""}
+QA_LABELS = {"verified": "Verified", "needs_check": "Needs check", "rejected": "Rejected"}
 
 APP_CSS = """
 <style>
@@ -212,26 +213,28 @@ left join lateral (
 """
 
 INSERT_SQL = """
-insert into gt_surveys (plot_id, user_id, username, crop_name, rice_method, crop_stage, description,
-                        geom, photo1_path, photo2_path, survey_date, survey_time)
-values (%(plot_id)s, %(user_id)s, %(username)s, %(crop)s, %(rice)s, %(stage)s, %(desc)s,
-        ST_SetSRID(ST_GeomFromText(%(wkt)s), 4326), %(p1)s, %(p2)s, %(sdate)s, %(stime)s)
+insert into gt_surveys (plot_id, user_id, username, crop_name, crop_method, crop_stage, description,
+                        geom, photo1_path, photo2_path, photo1_preview, photo2_preview, survey_date, survey_time)
+values (%(plot_id)s, %(user_id)s, %(username)s, %(crop)s, %(method)s, %(stage)s, %(desc)s,
+        ST_SetSRID(ST_GeomFromText(%(wkt)s), 4326), %(p1)s, %(p2)s, %(v1)s, %(v2)s, %(sdate)s, %(stime)s)
 returning plot_id
 """
 
 UPDATE_SQL = """
 update gt_surveys set
-  crop_name = %(crop)s, rice_method = %(rice)s, crop_stage = %(stage)s, description = %(desc)s,
+  crop_name = %(crop)s, crop_method = %(method)s, crop_stage = %(stage)s, description = %(desc)s,
   geom = coalesce(ST_SetSRID(ST_GeomFromText(%(wkt)s::text), 4326), geom),
-  photo1_path = coalesce(%(p1)s, photo1_path), photo2_path = coalesce(%(p2)s, photo2_path)
+  photo1_path = coalesce(%(p1)s, photo1_path), photo2_path = coalesce(%(p2)s, photo2_path),
+  photo1_preview = case when %(p1)s::text is null then photo1_preview else %(v1)s end,
+  photo2_preview = case when %(p2)s::text is null then photo2_preview else %(v2)s end
 where id = %(id)s::uuid and user_id = %(user_id)s and version = %(version)s and not is_deleted
 returning plot_id
 """
 
 RECORDS_SQL = """
-select id::text as id, plot_id, crop_name, rice_method, crop_stage, district, taluk, village, village_code,
+select id::text as id, plot_id, crop_name, crop_method, crop_stage, district, taluk, village, village_code,
        description, area_ha, centroid_lat, centroid_lng, overlap_plot_ids,
-       photo1_path, photo2_path, photos_purged_at, version, created_at, updated_at, survey_date, survey_time,
+       photo1_path, photo2_path, photo1_preview, photo2_preview, photos_purged_at, version, created_at, updated_at, survey_date, survey_time,
        ST_AsText(geom) as wkt
 from gt_surveys where user_id = %s and not is_deleted
 order by survey_date desc, survey_time desc
@@ -274,7 +277,8 @@ from gt_surveys s where not s.is_deleted and {FILTER_WHERE} group by 1 order by 
 
 ADMIN_RECORDS_SQL = f"""
 select s.id::text as id, s.plot_id, s.username, s.crop_name, s.village, s.taluk, s.district, s.area_ha,
-       s.survey_date, s.survey_time, s.is_deleted, s.archived_at, s.photo1_path, s.photo2_path, s.photos_purged_at
+       s.survey_date, s.survey_time, s.is_deleted, s.archived_at, s.photo1_path, s.photo2_path, s.photos_purged_at,
+       s.qa_status
 from gt_surveys s
 where {FILTER_WHERE}
   and (%(status)s = 'all' or (%(status)s = 'archived') = s.is_deleted)
@@ -283,12 +287,13 @@ limit {ADMIN_RECORDS_LIMIT}
 """
 
 EXPORT_COLUMNS = """
-select s.id::text as record_id, s.plot_id, s.username, u.user_no, s.crop_name, s.rice_method, s.crop_stage,
+select s.id::text as record_id, s.plot_id, s.username, u.user_no, s.crop_name, s.crop_method, s.crop_stage,
        s.district, s.taluk, s.village, s.village_code, s.description, s.area_ha, s.perimeter_m,
        s.centroid_lat, s.centroid_lng, s.overlap_plot_ids, s.is_deleted as archived, s.archived_at,
        s.photos_purged_at, s.photo1_path, s.photo2_path, s.survey_date, s.survey_time, s.created_at, s.updated_at,
+       s.qa_status, s.qa_note, q.username as qa_by, s.qa_at,
        ST_AsBinary(s.geom) as wkb
-from gt_surveys s join app_users u on u.id = s.user_id
+from gt_surveys s join app_users u on u.id = s.user_id left join app_users q on q.id = s.qa_by
 """
 EXPORT_FILTER_SQL = f"{EXPORT_COLUMNS} where not s.is_deleted and {FILTER_WHERE} order by s.username, s.plot_id"
 EXPORT_IDS_SQL = f"{EXPORT_COLUMNS} where s.id = any(%(rec_ids)s::uuid[]) order by s.username, s.plot_id"
@@ -310,6 +315,7 @@ def init_state():
         "edit_rec": None, "focus": None, "preview": None, "wiz": empty_wizard(), "reset_pending": False,
         "pending": [], "pending_tried_at": 0.0, "signed_urls": {}, "flash": [],
         "export": None, "downloaded_ids": set(), "admin_tbl_nonce": 0, "auth_view": "login", "new_pin": None,
+        "rv_cache": None, "rv_idx": 0, "rv_last_click": None,
     }
     for key, value in {**defaults, **FORM_DEFAULTS}.items():
         st.session_state.setdefault(key, value)
@@ -687,6 +693,27 @@ def my_records(user_id):
     return db_all(RECORDS_SQL, (user_id,))
 
 
+@st.cache_data(ttl=CATALOG_TTL_S, show_spinner=False)
+def crop_catalog(include_inactive=False):
+    crops = db_all("select id, name, sort_order, is_active from crops "
+                   "where %s or is_active order by sort_order, lower(name)", (include_inactive,))
+    options = db_all("select crop_id, kind, name from crop_options order by sort_order, lower(name)")
+    global_stages = [o["name"] for o in options if o["kind"] == "stage" and o["crop_id"] is None]
+    for c in crops:
+        c["methods"] = [o["name"] for o in options if o["kind"] == "method" and o["crop_id"] == c["id"]]
+        c["stages"] = [o["name"] for o in options if o["kind"] == "stage" and o["crop_id"] == c["id"]]
+    return {"crops": crops, "global_stages": global_stages}
+
+
+def crop_lists(crop_name):
+    # Methods and stages for a crop; a crop's own stages replace the common list
+    catalog = crop_catalog()
+    match = next((c for c in catalog["crops"] if c["name"] == crop_name), None)
+    methods = match["methods"] if match else []
+    stages = (match["stages"] if match and match["stages"] else catalog["global_stages"])
+    return methods, stages
+
+
 def clear_survey_caches():
     plots_in_bbox.clear()
     my_records.clear()
@@ -742,10 +769,10 @@ def stamp_lines(stamp_time, plot_id, crop, preview):
     ]
 
 
-def stamp_photo(raw, lines, max_edge=PHOTO_MAX_EDGE):
+def render_stamped(raw, lines, max_edge):
     with Image.open(io.BytesIO(raw)) as src:
         img = ImageOps.exif_transpose(src).convert("RGB")
-    img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)  # shrinks only, never enlarges
     width, height = img.size
     size = max(STAMP_MIN_FONT, int(width * STAMP_FONT_RATIO))
     font = ImageFont.load_default(size)
@@ -760,14 +787,94 @@ def stamp_photo(raw, lines, max_edge=PHOTO_MAX_EDGE):
     stroke = size // 28  # bolder text only on large photos
     for i, text in enumerate(lines):
         draw.text((pad, height + pad + i * line_h), text, fill="black", font=font, stroke_width=stroke, stroke_fill="black")
+    return out
+
+
+def jpeg_bytes(img, quality, exif=None):
     buf = io.BytesIO()
-    out.save(buf, "JPEG", quality=PHOTO_JPEG_QUALITY, subsampling=0, optimize=True)
+    if exif is None:
+        img.save(buf, "JPEG", quality=quality, subsampling=0, optimize=True)
+    else:
+        img.save(buf, "JPEG", quality=quality, subsampling=0, optimize=True, exif=exif)
     return buf.getvalue()
 
 
-def photo_path(username, plot_id, slot, replacement=False):
+def stamp_photo(raw, lines, max_edge=PREVIEW_MAX_EDGE):
+    return jpeg_bytes(render_stamped(raw, lines, max_edge), PHOTO_JPEG_QUALITY)
+
+
+def dms_to_deg(values, ref):
+    deg = float(values[0]) + float(values[1]) / 60 + float(values[2]) / 3600
+    return -deg if ref in ("S", "W") else deg
+
+
+def read_photo_meta(raw):
+    # Capture time and GPS written by the phone camera, when present
+    try:
+        with Image.open(io.BytesIO(raw)) as src:
+            exif = src.getexif()
+            sub, gps = exif.get_ifd(IFD.Exif), exif.get_ifd(IFD.GPSInfo)
+    except Exception:
+        return None, None
+    taken = None
+    text = sub.get(0x9003) or exif.get(0x0132)
+    if isinstance(text, str):
+        try:
+            taken = datetime.strptime(text.strip()[:19], "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            taken = None
+    position = None
+    try:
+        lat, lng = dms_to_deg(gps[2], gps.get(1, "N")), dms_to_deg(gps[4], gps.get(3, "E"))
+        if -90 <= lat <= 90 and -180 <= lng <= 180 and (lat, lng) != (0.0, 0.0):
+            position = (lat, lng)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, IndexError):
+        position = None
+    return taken, position
+
+
+def deg_to_dms(value):
+    value = abs(value)
+    deg = int(value)
+    minutes = int((value - deg) * 60)
+    seconds = round((value - deg - minutes / 60) * 3600, 4)
+    return (float(deg), float(minutes), seconds)
+
+
+def build_exif(raw, survey_time, preview, plot_id, crop, username):
+    # EXIF option B: the photo's own time and GPS when the phone kept them, otherwise survey time and centroid
+    taken, position = read_photo_meta(raw)
+    time_src = "photo" if taken else "survey"
+    gps_src = "photo" if position else "centroid"
+    taken = taken or survey_time.replace(tzinfo=None)
+    lat, lng = position or (preview["lat"], preview["lng"])
+    stamp = taken.strftime("%Y:%m:%d %H:%M:%S")
+    exif = Image.Exif()
+    exif[0x010E] = f"{plot_id} | {crop} | {place_text(preview)} | time: {time_src} | gps: {gps_src}"
+    exif[0x013B] = username
+    exif[0x0131] = EXIF_SOFTWARE
+    exif[0x0132] = stamp
+    sub = exif.get_ifd(IFD.Exif)
+    sub[0x9003] = stamp
+    sub[0x9011] = "+05:30"
+    gps = exif.get_ifd(IFD.GPSInfo)
+    gps[0] = b"\x02\x03\x00\x00"
+    gps[1], gps[2] = ("N" if lat >= 0 else "S"), deg_to_dms(lat)
+    gps[3], gps[4] = ("E" if lng >= 0 else "W"), deg_to_dms(lng)
+    return exif
+
+
+def final_photos(raw, lines, exif):
+    full = render_stamped(raw, lines, PHOTO_MAX_EDGE)
+    small = full.copy()
+    small.thumbnail((PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE), Image.Resampling.LANCZOS)
+    return jpeg_bytes(full, PHOTO_JPEG_QUALITY, exif), jpeg_bytes(small, PREVIEW_JPEG_QUALITY, exif)
+
+
+def photo_path(username, plot_id, slot, replacement=False, preview=False):
     suffix = f"_r{secrets.token_hex(4)}" if replacement else ""  # unique name, never overwrites a live photo
-    return f"users/{username.lower()}/photos/{plot_id}_{slot}{suffix}.jpg"
+    folder = "previews" if preview else "photos"
+    return f"users/{username.lower()}/{folder}/{plot_id}_{slot}{suffix}.jpg"
 
 
 def remove_photos(paths):
@@ -778,6 +885,14 @@ def remove_photos(paths):
             pass
 
 
+def upload_slot(auth, plot_id, slot, raw, lines, item, replacement):
+    exif = build_exif(raw, item["stamp_time"], item["preview"], plot_id, item["crop"], auth["username"])
+    full, small = final_photos(raw, lines, exif)
+    path = photo_path(auth["username"], plot_id, slot, replacement)
+    preview_path = photo_path(auth["username"], plot_id, slot, replacement, preview=True)
+    return [(path, full), (preview_path, small)]
+
+
 def save_new(auth, item):
     bucket, uploaded = get_bucket(), []
     try:
@@ -786,14 +901,15 @@ def save_new(auth, item):
             lines = stamp_lines(item["stamp_time"], plot_id, item["crop"], item["preview"])
             paths = {}
             for slot in (1, 2):
-                path = photo_path(auth["username"], plot_id, slot)
-                bucket.upload(path, stamp_photo(item[f"raw{slot}"], lines), {"content-type": "image/jpeg", "upsert": "false"})
-                uploaded.append(path)
-                paths[slot] = path
+                files = upload_slot(auth, plot_id, slot, item[f"raw{slot}"], lines, item, False)
+                for path, data in files:
+                    bucket.upload(path, data, {"content-type": "image/jpeg", "upsert": "false"})
+                    uploaded.append(path)
+                paths[slot] = (files[0][0], files[1][0])
             conn.execute(INSERT_SQL, {
                 "plot_id": plot_id, "user_id": auth["id"], "username": auth["username"], "crop": item["crop"],
-                "rice": item["rice"], "stage": item["stage"], "desc": item["desc"], "wkt": item["wkt"],
-                "p1": paths[1], "p2": paths[2],
+                "method": item["method"], "stage": item["stage"], "desc": item["desc"], "wkt": item["wkt"],
+                "p1": paths[1][0], "p2": paths[2][0], "v1": paths[1][1], "v2": paths[2][1],
                 "sdate": item["stamp_time"].date(), "stime": item["stamp_time"].time().replace(microsecond=0),
             })
         return plot_id
@@ -804,21 +920,22 @@ def save_new(auth, item):
 
 def save_edit(auth, rec, item):
     bucket, uploaded, replaced = get_bucket(), [], []
-    paths = {1: None, 2: None}
+    paths = {1: (None, None), 2: (None, None)}
     try:
         with get_pool().connection() as conn:
             lines = stamp_lines(item["stamp_time"], rec["plot_id"], item["crop"], item["preview"])
             for slot in (1, 2):
                 raw = item.get(f"raw{slot}")
                 if raw:
-                    path = photo_path(auth["username"], rec["plot_id"], slot, replacement=True)
-                    bucket.upload(path, stamp_photo(raw, lines), {"content-type": "image/jpeg", "upsert": "false"})
-                    uploaded.append(path)
-                    paths[slot] = path
-                    replaced.append(rec[f"photo{slot}_path"])
+                    files = upload_slot(auth, rec["plot_id"], slot, raw, lines, item, True)
+                    for path, data in files:
+                        bucket.upload(path, data, {"content-type": "image/jpeg", "upsert": "false"})
+                        uploaded.append(path)
+                    paths[slot] = (files[0][0], files[1][0])
+                    replaced.extend([rec[f"photo{slot}_path"], rec.get(f"photo{slot}_preview")])
             row = conn.execute(UPDATE_SQL, {
-                "crop": item["crop"], "rice": item["rice"], "stage": item["stage"], "desc": item["desc"],
-                "wkt": item["wkt"], "p1": paths[1], "p2": paths[2],
+                "crop": item["crop"], "method": item["method"], "stage": item["stage"], "desc": item["desc"],
+                "wkt": item["wkt"], "p1": paths[1][0], "p2": paths[2][0], "v1": paths[1][1], "v2": paths[2][1],
                 "id": rec["id"], "user_id": auth["id"], "version": rec["version"],
             }).fetchone()
             if row is None:
@@ -920,11 +1037,11 @@ def redraw():
 
 def start_edit(rec):
     reset_wizard()
-    crop_known = rec["crop_name"] in CROP_OPTIONS
-    st.session_state.f_crop = rec["crop_name"] if crop_known else "Other"
+    crop_known = rec["crop_name"] in [c["name"] for c in crop_catalog()["crops"]]
+    st.session_state.f_crop = rec["crop_name"] if crop_known else OTHER_CROP
     st.session_state.f_crop_other = "" if crop_known else rec["crop_name"]
-    st.session_state.f_rice = rec["rice_method"] if rec["rice_method"] in RICE_METHODS else RICE_METHODS[0]
-    st.session_state.f_stage = rec["crop_stage"] if rec["crop_stage"] in STAGE_OPTIONS else DEFAULT_STAGE
+    st.session_state.f_method = rec["crop_method"]
+    st.session_state.f_stage = rec["crop_stage"]
     st.session_state.f_desc = rec["description"] or ""
     st.session_state.edit_rec = rec
     st.session_state.focus = (rec["centroid_lat"], rec["centroid_lng"], RECORD_ZOOM)
@@ -954,14 +1071,21 @@ def refresh_data():
     st.session_state.signed_urls = {}
 
 
+def chosen_method_stage():
+    methods, stages = crop_lists(st.session_state.f_crop)
+    method = st.session_state.f_method if st.session_state.f_method in methods else None
+    stage = st.session_state.f_stage if st.session_state.f_stage in stages else None
+    return method, stage
+
+
 def current_crop():
-    if st.session_state.f_crop == "Other":
+    if st.session_state.f_crop == OTHER_CROP:
         return st.session_state.f_crop_other.strip() or None
     return st.session_state.f_crop
 
 
 # Map
-def build_base_map(focus, can_draw):
+def build_base_map(focus, can_draw, locate=True):
     location, zoom = ((focus[0], focus[1]), focus[2]) if focus else (DEFAULT_CENTER, DEFAULT_ZOOM)
     fmap = folium.Map(location=location, zoom_start=zoom, tiles=None, max_zoom=21, control_scale=True)
     for name, url in BASEMAPS:
@@ -981,7 +1105,7 @@ def build_base_map(focus, can_draw):
             edit_options={"edit": False, "remove": False},
         ).add_to(fmap)
     # Opens at the phone's GPS position unless a record is being shown
-    LocateControl(auto_start=focus is None, setView="once", initialZoomLevel=LOCATE_ZOOM, flyTo=False,
+    LocateControl(auto_start=locate and focus is None, setView="once", initialZoomLevel=LOCATE_ZOOM, flyTo=False,
                   showPopup=False, strings={"title": "My location"}).add_to(fmap)
     return fmap
 
@@ -1079,8 +1203,9 @@ def render_page_title(title, home_label="Home"):
 
 
 def info_line(preview):
+    lat, lng = preview.get("lat", preview.get("centroid_lat")), preview.get("lng", preview.get("centroid_lng"))
     return (f"{preview['area_ha']:.2f} ha · {preview['area_ha'] * HA_TO_ACRES:.2f} ac · {preview['perimeter_m']:.0f} m · "
-            f"{place_text(preview)} · {preview['lat']:.6f}, {preview['lng']:.6f}")
+            f"{place_text(preview)} · {lat:.6f}, {lng:.6f}")
 
 
 def survey_text(rec):
@@ -1173,13 +1298,22 @@ def page_crop(auth):
         st.warning(f"Overlaps existing plot(s): {', '.join(preview['overlaps'])}")
     with st.container(border=True):
         st.markdown("<div class='gt-card-title'>Crop details</div>", unsafe_allow_html=True)
-        st.selectbox("Crop type *", CROP_OPTIONS, index=None, placeholder="Select crop", key="f_crop",
+        crop_names = [c["name"] for c in crop_catalog()["crops"]] + [OTHER_CROP]
+        if st.session_state.f_crop not in crop_names:
+            st.session_state.f_crop = None
+        st.selectbox("Crop type *", crop_names, index=None, placeholder="Select crop", key="f_crop",
                      persist_state="session")
-        if st.session_state.f_crop == "Other":
+        if st.session_state.f_crop == OTHER_CROP:
             st.text_input("Crop name *", key="f_crop_other", persist_state="session")
-        if st.session_state.f_crop == "Paddy":
-            st.selectbox("Rice method", RICE_METHODS, key="f_rice", persist_state="session")
-        st.selectbox("Growth stage", STAGE_OPTIONS, key="f_stage", persist_state="session")
+        methods, stages = crop_lists(st.session_state.f_crop)
+        if methods:
+            if st.session_state.f_method not in methods:
+                st.session_state.f_method = methods[0]
+            st.selectbox("Method", methods, key="f_method", persist_state="session")
+        if stages:
+            if st.session_state.f_stage not in stages:
+                st.session_state.f_stage = stages[0]
+            st.selectbox("Growth stage", stages, key="f_stage", persist_state="session")
         st.text_area("Field and crop description (optional)", key="f_desc", height=80, persist_state="session")
     with st.container(horizontal=True):
         st.button("Back", on_click=go, args=(PAGE_DRAW,), icon=":material/arrow_back:", width="stretch")
@@ -1192,7 +1326,7 @@ def stamped_preview(slot, raw, lines):
     cached = st.session_state.wiz["stamped"].get(slot)
     if cached and cached["key"] == key:
         return cached["jpg"]
-    jpg = stamp_photo(raw, lines, max_edge=PREVIEW_MAX_EDGE)
+    jpg = stamp_photo(raw, lines)
     st.session_state.wiz["stamped"][slot] = {"key": key, "jpg": jpg}
     return jpg
 
@@ -1206,8 +1340,9 @@ def page_photos(auth):
     render_header(auth)
     render_page_title(f"Edit {rec['plot_id']}: photos" if rec else "Photos and submit", "Cancel")
 
-    rice = f" ({st.session_state.f_rice})" if crop == "Paddy" else ""
-    st.caption(f"{crop}{rice} · {st.session_state.f_stage} · {info_line(preview)}")
+    method, stage = chosen_method_stage()
+    parts = [crop + (f" ({method})" if method else ""), stage, info_line(preview)]
+    st.caption(" · ".join(p for p in parts if p))
 
     year = datetime.now(IST).year
     plot_label = rec["plot_id"] if rec else f"GT-{year}-{auth['user_no']:02d}-XXXXX"
@@ -1241,7 +1376,7 @@ def page_photos(auth):
     if submit:
         item = {
             "wkt": wiz["wkt"], "preview": preview, "crop": crop,
-            "rice": st.session_state.f_rice if crop == "Paddy" else None, "stage": st.session_state.f_stage,
+            "method": chosen_method_stage()[0], "stage": chosen_method_stage()[1],
             "desc": st.session_state.f_desc.strip() or None,
             "raw1": wiz["photos"].get(1), "raw2": wiz["photos"].get(2), "stamp_time": datetime.now(IST),
         }
@@ -1274,7 +1409,7 @@ def page_records(auth):
         r for r in records
         if (crop == "All crops" or r["crop_name"] == crop)
         and (not query or query in " ".join(str(r[k] or "") for k in
-             ("plot_id", "crop_name", "rice_method", "village", "taluk", "district", "description")).lower())
+             ("plot_id", "crop_name", "crop_method", "village", "taluk", "district", "description")).lower())
     ]
     if not shown:
         st.info("No matching records.")
@@ -1282,16 +1417,30 @@ def page_records(auth):
     pages = (len(shown) - 1) // RECORDS_PER_PAGE + 1
     page = st.number_input("Page", 1, pages, 1) if pages > 1 else 1
     page_rows = shown[(page - 1) * RECORDS_PER_PAGE: page * RECORDS_PER_PAGE]
-    urls = get_signed_urls([p for r in page_rows for p in (r["photo1_path"], r["photo2_path"]) if p])
+    urls = get_signed_urls([p for r in page_rows for p in (r["photo1_path"], r["photo2_path"],
+                                                           r["photo1_preview"], r["photo2_preview"]) if p])
     for rec in page_rows:
         render_record_card(auth, rec, urls)
+
+
+def render_photo_pair(rec, urls):
+    # Shows the small preview copy; the full photo opens only on request
+    c1, c2 = st.columns(2)
+    for col, slot in ((c1, 1), (c2, 2)):
+        full = urls.get(rec[f"photo{slot}_path"])
+        small = urls.get(rec.get(f"photo{slot}_preview")) or full
+        if small:
+            col.image(small, width="stretch")
+            col.markdown(f"[Open full size]({full})" if full else "")
+        else:
+            col.caption(f"Photo {slot} not available")
 
 
 def render_record_card(auth, rec, urls):
     with st.container(border=True):
         top, area = st.columns([3, 1])
-        rice = f" ({rec['rice_method']})" if rec["rice_method"] else ""
-        badges = f"<span class='gt-badge'>{rec['crop_name']}{rice}</span>"
+        method = f" ({rec['crop_method']})" if rec["crop_method"] else ""
+        badges = f"<span class='gt-badge'>{rec['crop_name']}{method}</span>"
         if rec["crop_stage"]:
             badges += f"<span class='gt-badge blue'>{rec['crop_stage']}</span>"
         if rec["overlap_plot_ids"]:
@@ -1303,13 +1452,7 @@ def render_record_card(auth, rec, urls):
         if rec["photos_purged_at"] and not (rec["photo1_path"] or rec["photo2_path"]):
             st.caption(f"Photos archived offline on {rec['photos_purged_at'].astimezone(IST):%Y-%m-%d}")
         else:
-            c1, c2 = st.columns(2)
-            for col, slot in ((c1, 1), (c2, 2)):
-                url = urls.get(rec[f"photo{slot}_path"])
-                if url:
-                    col.image(url, width="stretch")
-                else:
-                    col.caption(f"Photo {slot} not available")
+            render_photo_pair(rec, urls)
         if rec["description"]:
             st.caption(rec["description"])
         with st.container(horizontal=True):
@@ -1372,6 +1515,7 @@ def page_dashboard(auth):
     k2.metric("Area (ha)", f"{progress['area_ha'].sum():.2f}" if has else "0.00")
     k3.metric("Active surveyors", int((progress["plots"] > 0).sum()) if has else 0)
     k4.metric("Plots today", int(progress["today"].sum()) if has else 0)
+    render_storage_meter()
 
     with st.container(border=True):
         st.markdown("<div class='gt-card-title'>User-wise progress</div>", unsafe_allow_html=True)
@@ -1426,7 +1570,8 @@ def build_gpkg(rows):
     df["overlap_plot_ids"] = df["overlap_plot_ids"].map(lambda v: ", ".join(v) if v else None)
     df["survey_date"] = df["survey_date"].map(lambda d: d.isoformat() if pd.notna(d) else None)
     df["survey_time"] = df["survey_time"].map(lambda t: t.strftime("%H:%M:%S") if pd.notna(t) else None)
-    for col in ("created_at", "updated_at", "archived_at", "photos_purged_at"):
+    df["qa_status"] = df["qa_status"].map(lambda v: QA_LABELS.get(v) if v else None)
+    for col in ("created_at", "updated_at", "archived_at", "photos_purged_at", "qa_at"):
         df[col] = df[col].map(lambda t: t.astimezone(IST).strftime("%Y-%m-%d %H:%M:%S") if pd.notna(t) else None)
     gdf = gpd.GeoDataFrame(df, geometry=geoms, crs="EPSG:4326")
     with tempfile.TemporaryDirectory() as tmp:
@@ -1516,9 +1661,10 @@ def delete_records_permanently(rec_ids):
         batch = rec_ids[start:start + STORAGE_BATCH]
         try:
             with get_pool().connection() as conn:
-                rows = conn.execute("delete from gt_surveys where id = any(%s::uuid[]) "
-                                    "returning plot_id, photo1_path, photo2_path", (batch,)).fetchall()
-                paths = [p for r in rows for p in (r["photo1_path"], r["photo2_path"]) if p]
+                rows = conn.execute("delete from gt_surveys where id = any(%s::uuid[]) returning plot_id, "
+                                    "photo1_path, photo2_path, photo1_preview, photo2_preview", (batch,)).fetchall()
+                paths = [p for r in rows for p in (r["photo1_path"], r["photo2_path"], r["photo1_preview"],
+                                                   r["photo2_preview"]) if p]
                 if paths:
                     bucket.remove(paths)  # an error here rolls back the row delete
             deleted.extend(r["plot_id"] for r in rows)
@@ -1533,13 +1679,15 @@ def purge_photos(rec_ids):
         batch = rec_ids[start:start + STORAGE_BATCH]
         try:
             with get_pool().connection() as conn:
-                rows = conn.execute("select id::text as id, plot_id, photo1_path, photo2_path from gt_surveys "
-                                    "where id = any(%s::uuid[]) for update", (batch,)).fetchall()
-                paths = [p for r in rows for p in (r["photo1_path"], r["photo2_path"]) if p]
+                rows = conn.execute("select id::text as id, plot_id, photo1_path, photo2_path, photo1_preview, "
+                                    "photo2_preview from gt_surveys where id = any(%s::uuid[]) for update",
+                                    (batch,)).fetchall()
+                paths = [p for r in rows for p in (r["photo1_path"], r["photo2_path"], r["photo1_preview"],
+                                                   r["photo2_preview"]) if p]
                 if paths:
                     bucket.remove(paths)
-                conn.execute("update gt_surveys set photo1_path = null, photo2_path = null, photos_purged_at = now() "
-                             "where id = any(%s::uuid[])", (batch,))
+                conn.execute("update gt_surveys set photo1_path = null, photo2_path = null, photo1_preview = null, "
+                             "photo2_preview = null, photos_purged_at = now() where id = any(%s::uuid[])", (batch,))
             purged.extend(r["plot_id"] for r in rows)
         except (StorageException, psycopg.Error, *NETWORK_ERRORS):
             failed.extend(batch)
@@ -1557,6 +1705,7 @@ def page_admin_records(auth):
     render_header(auth)
     render_admin_nav()
     show_flash()
+    render_storage_meter()
     params, period = admin_filters("adm")
     if params is None:
         return
@@ -1573,16 +1722,17 @@ def page_admin_records(auth):
         for p, a, b in zip(df["photos_purged_at"], df["photo1_path"], df["photo2_path"])
     ]
     df["survey"] = [f"{r['survey_date']:%Y-%m-%d} {r['survey_time']:%H:%M}" if r["survey_date"] else "" for r in rows]
+    df["qa"] = [QA_LABELS.get(r["qa_status"], "") if r["qa_status"] else "" for r in rows]
     df["place"] = [place_text(r) for r in rows]
     if len(rows) >= ADMIN_RECORDS_LIMIT:
         st.caption(f"Showing the latest {ADMIN_RECORDS_LIMIT} records. Narrow the filters to see older ones.")
     event = st.dataframe(
-        df[["plot_id", "username", "crop_name", "place", "area_ha", "survey", "status", "photos"]],
+        df[["plot_id", "username", "crop_name", "place", "area_ha", "survey", "status", "qa", "photos"]],
         hide_index=True, width="stretch", on_select="rerun", selection_mode="multi-row",
         key=f"adm_tbl_{st.session_state.admin_tbl_nonce}",
         column_config={"plot_id": "Plot ID", "username": "User", "crop_name": "Crop", "place": "Village, taluk, district",
                        "area_ha": st.column_config.NumberColumn("Area (ha)", format="%.2f"),
-                       "survey": "Survey (IST)", "status": "Status", "photos": "Photos"},
+                       "survey": "Survey (IST)", "status": "Status", "qa": "QA", "photos": "Photos"},
     )
     selected = [rows[i]["id"] for i in event.selection.rows]
     st.caption(f"{len(selected)} record(s) selected. Tick rows in the table to act on them.")
@@ -1823,10 +1973,281 @@ def render_user_actions(actor, u):
                                 "{username} is now a field user.")
                 st.rerun()
 
+# Admin: storage meter
+@st.cache_data(ttl=300, show_spinner=False)
+def storage_usage():
+    return db_one("select coalesce(sum((metadata->>'size')::bigint), 0) as bytes, count(*) as files "
+                  "from storage.objects where bucket_id = %s", (BUCKET,))
+
+
+def render_storage_meter():
+    try:
+        usage = storage_usage()
+    except psycopg.Error:
+        st.caption("Photo storage usage is not available.")
+        return
+    used_mb = usage["bytes"] / (1024 * 1024)
+    fraction = used_mb / STORAGE_LIMIT_MB
+    st.progress(min(fraction, 1.0), text=f"Photo storage: {used_mb:,.0f} MB of {STORAGE_LIMIT_MB:,} MB "
+                                         f"({fraction:.0%}) | {usage['files']:,} files")
+    if fraction >= STORAGE_WARN_FRACTION:
+        st.error(f"Photo storage is above {STORAGE_WARN_FRACTION:.0%}. On Records, download a photos ZIP, "
+                 "then use Remove photos only.")
+
+
+# Admin: review one record at a time with QA
+REVIEW_SQL = f"""
+select s.id::text as id, s.plot_id, s.username, s.crop_name, s.crop_method, s.crop_stage, s.district, s.taluk,
+       s.village, s.village_code, s.description, s.area_ha, s.perimeter_m, s.centroid_lat, s.centroid_lng,
+       s.overlap_plot_ids, s.survey_date, s.survey_time, s.photo1_path, s.photo2_path, s.photo1_preview,
+       s.photo2_preview, s.photos_purged_at, s.qa_status, s.qa_note, s.qa_at, q.username as qa_by_name,
+       ST_AsGeoJSON(s.geom, 7) as gj
+from gt_surveys s left join app_users q on q.id = s.qa_by
+where not s.is_deleted and {FILTER_WHERE}
+  and (%(crop)s::text is null or s.crop_name = %(crop)s)
+  and (%(qa)s = 'all' or (%(qa)s = 'pending' and s.qa_status is null) or s.qa_status = %(qa)s)
+order by s.survey_date, s.survey_time, s.plot_id
+limit {ADMIN_RECORDS_LIMIT}
+"""
+QA_FILTERS = {"pending": "Not reviewed", "all": "All", "verified": "Verified", "needs_check": "Needs check",
+              "rejected": "Rejected"}
+REVIEW_NEIGHBOUR_DEG = 0.01
+
+
+def review_rows(params):
+    sig = tuple(sorted((k, str(v)) for k, v in params.items()))
+    cache = st.session_state.rv_cache
+    if not cache or cache["sig"] != sig:
+        rows = db_all(REVIEW_SQL, params)
+        for r in rows:
+            r["shape"] = shape(json.loads(r["gj"]))
+        st.session_state.rv_cache = cache = {"sig": sig, "rows": rows}
+        st.session_state.rv_idx = 0
+    return cache["rows"]
+
+
+def move_review(step, total):
+    st.session_state.rv_idx = max(0, min(total - 1, st.session_state.rv_idx + step))
+
+
+def save_qa(auth, rec, status, note, advance, total):
+    db_exec("update gt_surveys set qa_status = %s, qa_note = %s, qa_by = %s, qa_at = now() where id = %s::uuid",
+            (status, note.strip() or None, auth["id"], rec["id"]))
+    rec.update(qa_status=status, qa_note=note.strip() or None, qa_at=datetime.now(timezone.utc),
+               qa_by_name=auth["username"])
+    flash("success", f"{rec['plot_id']} marked {QA_LABELS[status]}.")
+    if advance:
+        move_review(1, total)
+
+
+def page_review(auth):
+    render_header(auth)
+    render_admin_nav()
+    show_flash()
+    params, _ = admin_filters("rev")
+    if params is None:
+        return
+    c1, c2 = st.columns(2)
+    crop = c1.selectbox("Crop", ["All crops"] + [c["name"] for c in crop_catalog(include_inactive=True)["crops"]],
+                        key="rev_crop")
+    qa = c2.selectbox("QA status", list(QA_FILTERS), format_func=QA_FILTERS.get, key="rev_qa")
+    rows = review_rows({**params, "crop": None if crop == "All crops" else crop, "qa": qa})
+    if not rows:
+        st.info("No surveys match the filters.")
+        return
+    total = len(rows)
+    st.session_state.rv_idx = min(st.session_state.rv_idx, total - 1)
+    rec = rows[st.session_state.rv_idx]
+
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.button("Previous", on_click=move_review, args=(-1, total), icon=":material/arrow_back:",
+                  disabled=st.session_state.rv_idx == 0)
+        st.markdown(f"**Record {st.session_state.rv_idx + 1} of {total}**")
+        st.button("Next", on_click=move_review, args=(1, total), icon=":material/arrow_forward:",
+                  disabled=st.session_state.rv_idx >= total - 1, type="primary")
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        jump = st.text_input("Go to Plot ID", key="rev_jump", placeholder="GT-2026-07-00012")
+        if st.button("Go", icon=":material/search:"):
+            match = next((i for i, r in enumerate(rows) if r["plot_id"].lower() == jump.strip().lower()), None)
+            if match is None:
+                st.warning("That Plot ID is not in the filtered list.")
+            else:
+                st.session_state.rv_idx = match
+                st.rerun()
+
+    neighbours = [r for r in rows if r is not rec
+                  and abs(r["centroid_lat"] - rec["centroid_lat"]) < REVIEW_NEIGHBOUR_DEG
+                  and abs(r["centroid_lng"] - rec["centroid_lng"]) < REVIEW_NEIGHBOUR_DEG]
+    groups = [single_shape_group("Other surveys", None, COLOR_TEAM, "")]
+    if neighbours:
+        fg = folium.FeatureGroup(name="Other surveys")
+        folium.GeoJson(
+            {"type": "FeatureCollection", "features": [
+                {"type": "Feature", "geometry": json.loads(r["gj"]), "properties": {"label": f"{r['plot_id']} | {r['crop_name']}"}}
+                for r in neighbours]},
+            style_function=lambda f: {"color": COLOR_TEAM, "fillColor": COLOR_TEAM, "weight": 2, "fillOpacity": 0.25},
+            tooltip=folium.GeoJsonTooltip(fields=["label"], labels=False),
+        ).add_to(fg)
+        groups = [fg]
+    groups.append(single_shape_group("Current survey", shapely.to_wkt(rec["shape"]), COLOR_EDIT, rec["plot_id"]))
+    out = st_folium(
+        build_base_map(None, can_draw=False, locate=False), key="rv_map", height=MAP_HEIGHT, use_container_width=True,
+        center=(rec["centroid_lat"], rec["centroid_lng"]), zoom=RECORD_ZOOM, feature_group_to_add=groups,
+        layer_control=folium.LayerControl(collapsed=True), returned_objects=["last_object_clicked"],
+    )
+    click = (out or {}).get("last_object_clicked")
+    if click and click != st.session_state.rv_last_click:  # a tap on a polygon opens that survey
+        st.session_state.rv_last_click = click
+        point = shapely.Point(click["lng"], click["lat"])
+        hit = next((i for i, r in enumerate(rows) if r["shape"].contains(point)), None)
+        if hit is not None and hit != st.session_state.rv_idx:
+            st.session_state.rv_idx = hit
+            st.rerun()
+    st.caption("Tap a violet polygon to open that survey.")
+
+    method = f" ({rec['crop_method']})" if rec["crop_method"] else ""
+    st.markdown(f"<div class='gt-card-title'>{rec['plot_id']}</div>"
+                f"<span class='gt-badge'>{rec['crop_name']}{method}</span>"
+                + (f"<span class='gt-badge blue'>{rec['crop_stage']}</span>" if rec["crop_stage"] else "")
+                + (f"<span class='gt-badge grey'>{QA_LABELS[rec['qa_status']]}</span>" if rec["qa_status"] else ""),
+                unsafe_allow_html=True)
+    st.caption(f"{rec['username']} | {survey_text(rec)} | {info_line(rec)}")
+    if rec["overlap_plot_ids"]:
+        st.warning(f"Overlaps: {', '.join(rec['overlap_plot_ids'])}")
+    if rec["description"]:
+        st.caption(rec["description"])
+    if rec["photos_purged_at"] and not (rec["photo1_path"] or rec["photo2_path"]):
+        st.caption(f"Photos archived offline on {rec['photos_purged_at'].astimezone(IST):%Y-%m-%d}")
+    else:
+        urls = get_signed_urls([p for p in (rec["photo1_path"], rec["photo2_path"], rec["photo1_preview"],
+                                            rec["photo2_preview"]) if p])
+        render_photo_pair(rec, urls)
+
+    with st.container(border=True):
+        st.markdown("<div class='gt-card-title'>Quality check</div>", unsafe_allow_html=True)
+        if rec["qa_status"]:
+            st.caption(f"Last marked {QA_LABELS[rec['qa_status']]} by {rec['qa_by_name'] or '-'} on "
+                       f"{rec['qa_at'].astimezone(IST):%Y-%m-%d %H:%M} IST")
+        options = list(QA_LABELS)
+        status = st.radio("Result", options, format_func=QA_LABELS.get, horizontal=True, key=f"qa_s_{rec['id']}",
+                          index=options.index(rec["qa_status"]) if rec["qa_status"] else 0)
+        note = st.text_area("Note (optional)", rec["qa_note"] or "", key=f"qa_n_{rec['id']}", height=70)
+        with st.container(horizontal=True):
+            st.button("Save", on_click=save_qa, args=(auth, rec, status, note, False, total), icon=":material/save:")
+            st.button("Save and next", on_click=save_qa, args=(auth, rec, status, note, True, total), type="primary",
+                      icon=":material/skip_next:")
+
+
+# Admin: crops, methods and growth stages
+def text_lines(text):
+    seen, items = set(), []
+    for line in (text or "").splitlines():
+        name = line.strip()
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            items.append(name)
+    return items
+
+
+def replace_options(conn, crop_id, kind, names):
+    if crop_id is None:
+        conn.execute("delete from crop_options where crop_id is null and kind = %s", (kind,))
+    else:
+        conn.execute("delete from crop_options where crop_id = %s and kind = %s", (crop_id, kind))
+    for order, name in enumerate(names, start=1):
+        conn.execute("insert into crop_options (crop_id, kind, name, sort_order) values (%s, %s, %s, %s)",
+                     (crop_id, kind, name, order * 10))
+
+
+def save_crop(auth, crop, name, order, active, methods, stages, rename_old):
+    try:
+        with get_pool().connection() as conn:
+            if crop is None:
+                crop_id = conn.execute("insert into crops (name, sort_order, is_active, created_by) "
+                                       "values (%s, %s, %s, %s) returning id",
+                                       (name, order, active, auth["id"])).fetchone()["id"]
+            else:
+                crop_id = crop["id"]
+                conn.execute("update crops set name = %s, sort_order = %s, is_active = %s where id = %s",
+                             (name, order, active, crop_id))
+                if rename_old and name != crop["name"]:
+                    conn.execute("update gt_surveys set crop_name = %s where crop_name = %s", (name, crop["name"]))
+            replace_options(conn, crop_id, "method", methods)
+            replace_options(conn, crop_id, "stage", stages)
+    except psycopg.errors.UniqueViolation:
+        return "A crop with this name already exists."
+    except psycopg.Error as err:
+        return f"Not saved: {err.diag.message_primary or err}"
+    crop_catalog.clear()
+    clear_survey_caches()
+    return None
+
+
+def page_crops(auth):
+    render_header(auth)
+    render_admin_nav()
+    show_flash()
+    catalog = crop_catalog(include_inactive=True)
+    crops = catalog["crops"]
+    with st.container(border=True):
+        st.markdown("<div class='gt-card-title'>Crops</div>", unsafe_allow_html=True)
+        st.dataframe(pd.DataFrame([{
+            "Order": c["sort_order"], "Crop": c["name"], "Active": c["is_active"],
+            "Methods": ", ".join(c["methods"]), "Growth stages": ", ".join(c["stages"]) or "Common list",
+        } for c in crops]), hide_index=True, width="stretch")
+        st.caption(f'"{OTHER_CROP}" (type a name) is always offered to field users after this list.')
+
+    with st.container(border=True):
+        st.markdown("<div class='gt-card-title'>Add or edit a crop</div>", unsafe_allow_html=True)
+        by_id = {c["id"]: c for c in crops}
+        pick = st.selectbox("Crop", [None] + list(by_id), key="crop_pick",
+                            format_func=lambda i: "New crop" if i is None else by_id[i]["name"])
+        crop = by_id.get(pick)
+        next_order = max([c["sort_order"] for c in crops], default=0) + 10
+        with st.form(f"crop_form_{pick}"):
+            c1, c2, c3 = st.columns([3, 1, 1], vertical_alignment="bottom")
+            name = c1.text_input("Crop name", crop["name"] if crop else "")
+            order = c2.number_input("Order", 0, 10000, crop["sort_order"] if crop else next_order, step=10)
+            active = c3.checkbox("Active", crop["is_active"] if crop else True)
+            methods = st.text_area("Methods, one per line (optional)", "\n".join(crop["methods"]) if crop else "",
+                                   height=90)
+            stages = st.text_area("Growth stages for this crop, one per line (leave empty to use the common list)",
+                                  "\n".join(crop["stages"]) if crop else "", height=110)
+            rename_old = st.checkbox("Also rename this crop in existing surveys") if crop else False
+            saved = st.form_submit_button("Save crop", type="primary", icon=":material/save:")
+        if saved:
+            clean = " ".join(name.split())
+            error = None if clean else "Enter the crop name."
+            if not error and clean.lower() == OTHER_CROP.lower():
+                error = f'"{OTHER_CROP}" is reserved.'
+            error = error or save_crop(auth, crop, clean, int(order), active, text_lines(methods), text_lines(stages),
+                                       rename_old)
+            if error:
+                st.error(error)
+            else:
+                flash("success", f"{clean} saved.")
+                st.rerun()
+
+    with st.container(border=True):
+        st.markdown("<div class='gt-card-title'>Common growth stages (all crops)</div>", unsafe_allow_html=True)
+        with st.form("stages_form"):
+            common = st.text_area("One per line, in order", "\n".join(catalog["global_stages"]), height=170)
+            saved = st.form_submit_button("Save common stages", type="primary", icon=":material/save:")
+        if saved:
+            try:
+                with get_pool().connection() as conn:
+                    replace_options(conn, None, "stage", text_lines(common))
+                crop_catalog.clear()
+                flash("success", "Common growth stages saved.")
+                st.rerun()
+            except psycopg.Error as err:
+                st.error(f"Not saved: {err.diag.message_primary or err}")
+
 
 def render_admin_nav():
     with st.container(horizontal=True, vertical_alignment="center"):
-        st.segmented_control("View", [ADMIN_DASHBOARD, ADMIN_RECORDS, ADMIN_USERS, ADMIN_MAP], key="admin_nav", required=True,
+        st.segmented_control("View", [ADMIN_DASHBOARD, ADMIN_REVIEW, ADMIN_RECORDS, ADMIN_USERS, ADMIN_CROPS, ADMIN_MAP],
+                             key="admin_nav", required=True,
                              label_visibility="collapsed")
         st.button("Refresh", on_click=refresh_data, icon=":material/refresh:")
         st.button("Log out", on_click=request_logout, icon=":material/logout:")
@@ -1846,8 +2267,8 @@ retry_pending(auth)
 
 try:
     if auth["role"] in ADMIN_ROLES:
-        admin_pages = {ADMIN_DASHBOARD: page_dashboard, ADMIN_RECORDS: page_admin_records, ADMIN_USERS: page_users,
-                       ADMIN_MAP: page_map}
+        admin_pages = {ADMIN_DASHBOARD: page_dashboard, ADMIN_REVIEW: page_review, ADMIN_RECORDS: page_admin_records,
+                       ADMIN_USERS: page_users, ADMIN_CROPS: page_crops, ADMIN_MAP: page_map}
         admin_pages[st.session_state.admin_nav](auth)
     else:
         field_pages = {PAGE_HOME: page_home, PAGE_DRAW: page_draw, PAGE_CROP: page_crop, PAGE_PHOTOS: page_photos,
