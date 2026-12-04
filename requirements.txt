@@ -1,0 +1,14 @@
+streamlit>=1.68
+streamlit-folium>=0.28.1
+folium>=1.0
+streamlit-cookies-controller>=0.0.4
+psycopg[binary]>=3.2
+psycopg-pool>=3.2
+supabase>=2.34
+shapely>=2.0
+pillow>=11.0
+pillow-heif>=1.0
+geopandas>=1.0
+pyogrio>=0.10
+pandas>=2.0
+httpx

@@ -1,0 +1,7 @@
+.streamlit/secrets.toml
+*.gpkg
+.venv/
+__pycache__/
+index.html
+sw.js
+manifest.json

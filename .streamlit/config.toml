@@ -1,0 +1,13 @@
+[server]
+maxUploadSize = 15
+
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "none"
+disableDataExport = true
+
+[theme]
+primaryColor = "#059669"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#ecfdf5"
+textColor = "#0f172a"
