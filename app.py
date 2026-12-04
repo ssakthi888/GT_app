@@ -1986,7 +1986,7 @@ def render_storage_meter():
     except psycopg.Error:
         st.caption("Photo storage usage is not available.")
         return
-    used_mb = usage["bytes"] / (1024 * 1024)
+    used_mb = float(usage["bytes"]) / (1024 * 1024)
     fraction = used_mb / STORAGE_LIMIT_MB
     st.progress(min(fraction, 1.0), text=f"Photo storage: {used_mb:,.0f} MB of {STORAGE_LIMIT_MB:,} MB "
                                          f"({fraction:.0%}) | {usage['files']:,} files")
