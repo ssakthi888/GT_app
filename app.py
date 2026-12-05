@@ -1,4 +1,6 @@
 # @title **CropGT Ground Truth Survey (Streamlit)**
+
+import copy
 import hashlib
 import io
 import json
@@ -39,6 +41,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # Pages
 PAGE_HOME, PAGE_DRAW, PAGE_CROP, PAGE_PHOTOS = "home", "draw", "crop", "photos"
 PAGE_RECORDS, PAGE_MAP = "records", "map"
+DRAFT_PAGES = (PAGE_DRAW, PAGE_CROP, PAGE_PHOTOS)  # wizard pages restored after a page reload
 ADMIN_DASHBOARD, ADMIN_REVIEW, ADMIN_RECORDS = "Dashboard", "Review", "Records"
 ADMIN_USERS, ADMIN_CROPS, ADMIN_MAP = "Users", "Crops", "Map"
 ROLE_FIELD, ROLE_ADMIN, ROLE_MASTER = "field", "admin", "master"
@@ -83,6 +86,7 @@ PHOTO_MAX_EDGE = 2560       # full photo; smaller originals are kept at their ow
 PREVIEW_MAX_EDGE = 1000     # stored preview copy and the stamp preview on page 4
 PHOTO_JPEG_QUALITY = 90
 PREVIEW_JPEG_QUALITY = 82
+SHRINK_JPEG_QUALITY = 95    # reduced original kept in session; high so the second encode loses little
 EXIF_SOFTWARE = "CropGT Survey"
 STAMP_FONT_RATIO = 0.022    # font height as a fraction of image width
 STAMP_MIN_FONT = 16
@@ -315,7 +319,7 @@ def init_state():
         "edit_rec": None, "focus": None, "preview": None, "wiz": empty_wizard(), "reset_pending": False,
         "pending": [], "pending_tried_at": 0.0, "signed_urls": {}, "flash": [],
         "export": None, "downloaded_ids": set(), "admin_tbl_nonce": 0, "auth_view": "login", "new_pin": None,
-        "rv_cache": None, "rv_idx": 0, "rv_last_click": None,
+        "rv_cache": None, "rv_idx": 0, "rv_last_click": None, "draft_checked": False,
     }
     for key, value in {**defaults, **FORM_DEFAULTS}.items():
         st.session_state.setdefault(key, value)
@@ -621,6 +625,8 @@ def run_logout():
     except NETWORK_ERRORS:
         flash("error", "Cannot reach the database. Logout needs a connection.")
         return
+    
+    draft_store().pop(auth["id"], None)
     clear_cookie()
     for key in [k for k in st.session_state.keys() if k != "cookie_ctl"]:
         del st.session_state[key]
@@ -771,8 +777,8 @@ def stamp_lines(stamp_time, plot_id, crop, preview):
 
 def render_stamped(raw, lines, max_edge):
     with Image.open(io.BytesIO(raw)) as src:
+        src.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)  # shrinks only; JPEG decodes at reduced scale
         img = ImageOps.exif_transpose(src).convert("RGB")
-    img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)  # shrinks only, never enlarges
     width, height = img.size
     size = max(STAMP_MIN_FONT, int(width * STAMP_FONT_RATIO))
     font = ImageFont.load_default(size)
@@ -870,6 +876,22 @@ def final_photos(raw, lines, exif):
     small.thumbnail((PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE), Image.Resampling.LANCZOS)
     return jpeg_bytes(full, PHOTO_JPEG_QUALITY, exif), jpeg_bytes(small, PREVIEW_JPEG_QUALITY, exif)
 
+def shrink_photo(raw):
+    # Reduce a large original once to PHOTO_MAX_EDGE, keeping its EXIF (capture time, GPS)
+    try:
+        with Image.open(io.BytesIO(raw)) as src:
+            if max(src.size) <= PHOTO_MAX_EDGE:
+                return raw
+            exif = src.getexif()
+            exif.get_ifd(IFD.Exif)
+            exif.get_ifd(IFD.GPSInfo)  # load sub-IFDs so they are written back
+            src.thumbnail((PHOTO_MAX_EDGE, PHOTO_MAX_EDGE), Image.Resampling.LANCZOS)
+            img = ImageOps.exif_transpose(src).convert("RGB")
+        exif.pop(0x0112, None)  # orientation already applied
+        return jpeg_bytes(img, SHRINK_JPEG_QUALITY, exif)
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        return raw  # left as is; page 4 shows the error
+
 
 def photo_path(username, plot_id, slot, replacement=False, preview=False):
     suffix = f"_r{secrets.token_hex(4)}" if replacement else ""  # unique name, never overwrites a live photo
@@ -960,8 +982,8 @@ def run_save(auth, item, rec=None):
     except EditConflict:
         st.error("This record was changed or deleted since you opened it. Reopen it from My records.")
         return False
-    except UnidentifiedImageError:
-        st.error("One of the photos could not be read. Use a JPEG, PNG or HEIC photo.")
+    except (UnidentifiedImageError, Image.DecompressionBombError):
+        st.error("One of the photos could not be read or is too large. Use a JPEG, PNG or HEIC photo.")
         return False
     except psycopg.Error as err:
         st.error(f"Not saved: {err.diag.message_primary or err}")
@@ -1057,7 +1079,7 @@ def view_on_map(rec):
 def store_photo(slot, key):
     upload = st.session_state.get(key)
     if upload is not None:
-        st.session_state.wiz["photos"][slot] = upload.getvalue()
+        st.session_state.wiz["photos"][slot] = shrink_photo(upload.getvalue())
         st.session_state.wiz["stamped"].pop(slot, None)
         st.session_state.up_nonce = {**st.session_state.up_nonce, slot: st.session_state.up_nonce[slot] + 1}
 
@@ -1070,6 +1092,36 @@ def refresh_data():
     clear_survey_caches()
     st.session_state.signed_urls = {}
 
+
+
+# Draft kept on the server per field user, so a page reload (phone camera) does not lose the survey
+@st.cache_resource(show_spinner=False)
+def draft_store():
+    return {}
+
+
+def save_draft(auth):
+    if auth["role"] != ROLE_FIELD:
+        return
+    keys = ["pending"]
+    if st.session_state.page in DRAFT_PAGES:
+        keys += ["page", "wiz", "edit_rec", "focus", *FORM_DEFAULTS]
+    if st.session_state.pending or len(keys) > 1:
+        draft_store()[auth["id"]] = copy.deepcopy({k: st.session_state[k] for k in keys})
+    else:
+        draft_store().pop(auth["id"], None)
+
+
+def restore_draft(auth):
+    if st.session_state.draft_checked or auth["role"] != ROLE_FIELD:
+        return
+    st.session_state.draft_checked = True
+    draft = draft_store().get(auth["id"])
+    if not draft:
+        return
+    for key, value in copy.deepcopy(draft).items():
+        st.session_state[key] = value
+    st.toast("Your unfinished survey was restored.", icon=":material/restore:")
 
 def chosen_method_stage():
     methods, stages = crop_lists(st.session_state.f_crop)
@@ -1346,7 +1398,8 @@ def page_photos(auth):
 
     year = datetime.now(IST).year
     plot_label = rec["plot_id"] if rec else f"GT-{year}-{auth['user_no']:02d}-XXXXX"
-    lines = stamp_lines(datetime.now(IST).replace(second=0), plot_label, crop, preview)
+    preview_time = wiz.setdefault("preview_time", datetime.now(IST).replace(second=0))
+    lines = stamp_lines(preview_time, plot_label, crop, preview)
     titles = {1: "Photo 1: field wide view", 2: "Photo 2: crop close-up"}
     for slot in (1, 2):
         with st.container(border=True):
@@ -1357,9 +1410,10 @@ def page_photos(auth):
                 try:
                     st.image(stamped_preview(slot, raw, lines), width="stretch",
                              caption="Stamp preview: the Plot ID and time are set on Submit" if not rec else "Stamp preview")
-                except (UnidentifiedImageError, OSError):
+                except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
                     wiz["photos"].pop(slot, None)
-                    st.error("This photo could not be read. Choose a JPEG, PNG or HEIC photo.")
+                    st.error("This photo could not be read or is too large. Use a JPEG, PNG or HEIC photo "
+                             "taken in the normal camera mode (not 50/108/200 MP).")
             elif rec:
                 st.caption("Current photo is kept unless you choose a new one.")
             key = f"up{slot}_{st.session_state.up_nonce[slot]}"
@@ -2263,7 +2317,9 @@ init_state()
 apply_pending_reset()
 auth = login_gate()
 run_logout()
+restore_draft(auth)
 retry_pending(auth)
+save_draft(auth)
 
 try:
     if auth["role"] in ADMIN_ROLES:
