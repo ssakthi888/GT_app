@@ -1,5 +1,7 @@
 .streamlit/secrets.toml
 *.gpkg
+*.sql
+*Setup.txt
 .venv/
 __pycache__/
 index.html
