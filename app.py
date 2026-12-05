@@ -79,7 +79,7 @@ CATALOG_TTL_S = 60
 # Photos
 PHOTO_TYPES = ["jpg", "jpeg", "png", "heic", "heif"]
 PHOTO_MAX_MB = 25
-PHOTO_MAX_EDGE = 5120       # full photo; smaller originals are kept at their own size
+PHOTO_MAX_EDGE = 2560       # full photo; smaller originals are kept at their own size
 PREVIEW_MAX_EDGE = 1000     # stored preview copy and the stamp preview on page 4
 PHOTO_JPEG_QUALITY = 90
 PREVIEW_JPEG_QUALITY = 82
