@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="https://cdn.jsdelivr.net/npm/exifr@7/dist/full.umd.js"></script>
+<style>
+  body { margin: 0; font-family: "Source Sans Pro", sans-serif; background: transparent; }
+  #label { font-size: 0.85rem; color: #334155; margin-bottom: 6px; }
+  .row { display: flex; gap: 8px; }
+  label.btn { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 46px;
+    border-radius: 999px; font-weight: 700; font-size: 0.95rem; cursor: pointer;
+    border: 1px solid #059669; color: #065f46; background: #ffffff; }
+  label.btn.primary { background: #059669; color: #ffffff; }
+  input[type=file] { display: none; }
+  #status { font-size: 0.85rem; color: #334155; margin-top: 6px; min-height: 1.2em; }
+  #status.error { color: #b91c1c; font-weight: 600; }
+</style>
+</head>
+<body>
+<div id="label"></div>
+<div class="row">
+  <label class="btn primary"><input id="cam" type="file" accept="image/*" capture="environment">Camera</label>
+  <label class="btn"><input id="gal" type="file" accept="image/*">Gallery</label>
+</div>
+<div id="status"></div>
+<script>
+  // Streamlit component protocol (components v1)
+  const send = (type, data) => window.parent.postMessage({ isStreamlitMessage: true, type, ...data }, "*");
+  const setHeight = () => send("streamlit:setFrameHeight", { height: document.body.scrollHeight });
+  const statusEl = document.getElementById("status");
+  let args = { label: "", maxEdge: 2560, quality: 0.92, maxMb: 25 };
+  let busy = false;
+
+  function setStatus(text, isError) {
+    statusEl.textContent = text;
+    statusEl.className = isError ? "error" : "";
+    setHeight();
+  }
+
+  window.addEventListener("message", (event) => {
+    if (!event.data || event.data.type !== "streamlit:render") return;
+    const a = event.data.args || {};
+    args = { label: a.label || "", maxEdge: a.max_edge || 2560, quality: a.quality || 0.92, maxMb: a.max_mb || 25 };
+    document.getElementById("label").textContent = args.label;
+    setHeight();
+  });
+
+  // Capture time and GPS from the original file (the resized copy has no EXIF)
+  async function readMeta(file) {
+    const meta = { taken: null, lat: null, lng: null };
+    if (!window.exifr) return meta;
+    try {
+      const tags = await exifr.parse(file, { pick: ["DateTimeOriginal", "ModifyDate"], reviveValues: false });
+      if (tags) meta.taken = tags.DateTimeOriginal || tags.ModifyDate || null;
+    } catch (e) {}
+    try {
+      const gps = await exifr.gps(file);
+      if (gps && isFinite(gps.latitude) && isFinite(gps.longitude)) { meta.lat = gps.latitude; meta.lng = gps.longitude; }
+    } catch (e) {}
+    return meta;
+  }
+
+  // Resize on the phone; the browser applies EXIF orientation when drawing
+  async function resize(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      const w = img.naturalWidth, h = img.naturalHeight;
+      const scale = Math.min(1, args.maxEdge / Math.max(w, h));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(w * scale);
+      canvas.height = Math.round(h * scale);
+      const ctx = canvas.getContext("2d");
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", args.quality));
+      canvas.width = canvas.height = 0;
+      if (!blob) throw new Error("resize failed");
+      return blob;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function toBase64(blob) {
+    return new Promise((res, rej) => {
+      const reader = new FileReader();
+      reader.onload = () => res(reader.result.split(",")[1]);
+      reader.onerror = rej;
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function handle(input) {
+    const file = input.files && input.files[0];
+    input.value = "";
+    if (!file || busy) return;
+    busy = true;
+    setStatus("Preparing photo...");
+    try {
+      const meta = await readMeta(file);
+      let blob = null;
+      try { blob = await resize(file); } catch (e) { blob = null; }
+      const resized = !!blob;
+      if (!resized) {  // browser cannot decode it (e.g. HEIC on Android): send the original
+        if (file.size > args.maxMb * 1024 * 1024) throw new Error(`Photo is larger than ${args.maxMb} MB. Use the normal camera mode.`);
+        blob = file;
+      }
+      setStatus("Sending photo...");
+      const data = await toBase64(blob);
+      send("streamlit:setComponentValue", {
+        value: { id: Date.now(), data, resized, name: file.name, ...meta }, dataType: "json",
+      });
+    } catch (e) {
+      setStatus(e.message || "This photo could not be read.", true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  document.getElementById("cam").addEventListener("change", (e) => handle(e.target));
+  document.getElementById("gal").addEventListener("change", (e) => handle(e.target));
+  window.addEventListener("load", setHeight);
+  send("streamlit:componentReady", { apiVersion: 1 });
+</script>
+</body>
+</html>

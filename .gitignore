@@ -4,6 +4,3 @@
 *Setup.txt
 .venv/
 __pycache__/
-index.html
-sw.js
-manifest.json

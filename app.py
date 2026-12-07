@@ -1,5 +1,6 @@
 # @title **CropGT Ground Truth Survey (Streamlit)**
 
+import base64
 import copy
 import hashlib
 import io
@@ -23,6 +24,7 @@ import psycopg
 import psycopg_pool
 import shapely
 import streamlit as st
+import streamlit.components.v1 as components
 from folium.plugins import Draw, LocateControl
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 from PIL.ExifTags import IFD
@@ -82,6 +84,8 @@ CATALOG_TTL_S = 60
 # Photos
 PHOTO_TYPES = ["jpg", "jpeg", "png", "heic", "heif"]
 PHOTO_MAX_MB = 25
+PICKER_DIR = Path(__file__).parent / "photo_picker"  # component frontend (index.html)
+PICKER_JPEG_QUALITY = 0.92  # JPEG quality of the photo resized on the phone
 PHOTO_MAX_EDGE = 2560       # full photo; smaller originals are kept at their own size
 PREVIEW_MAX_EDGE = 1000     # stored preview copy and the stamp preview on page 4
 PHOTO_JPEG_QUALITY = 90
@@ -309,7 +313,7 @@ class EditConflict(Exception):
 
 # Session and authentication
 def empty_wizard():
-    return {"wkt": None, "preview": None, "photos": {}, "stamped": {}}
+    return {"wkt": None, "preview": None, "photos": {}, "stamped": {}, "meta": {}}
 
 
 def init_state():
@@ -847,9 +851,9 @@ def deg_to_dms(value):
     return (float(deg), float(minutes), seconds)
 
 
-def build_exif(raw, survey_time, preview, plot_id, crop, username):
+def build_exif(raw, survey_time, preview, plot_id, crop, username, meta=None):
     # EXIF option B: the photo's own time and GPS when the phone kept them, otherwise survey time and centroid
-    taken, position = read_photo_meta(raw)
+    taken, position = meta or read_photo_meta(raw)  # meta: read on the phone before resizing
     time_src = "photo" if taken else "survey"
     gps_src = "photo" if position else "centroid"
     taken = taken or survey_time.replace(tzinfo=None)
@@ -908,7 +912,8 @@ def remove_photos(paths):
 
 
 def upload_slot(auth, plot_id, slot, raw, lines, item, replacement):
-    exif = build_exif(raw, item["stamp_time"], item["preview"], plot_id, item["crop"], auth["username"])
+    exif = build_exif(raw, item["stamp_time"], item["preview"], plot_id, item["crop"], auth["username"],
+                      item.get(f"meta{slot}"))
     full, small = final_photos(raw, lines, exif)
     path = photo_path(auth["username"], plot_id, slot, replacement)
     preview_path = photo_path(auth["username"], plot_id, slot, replacement, preview=True)
@@ -1076,12 +1081,30 @@ def view_on_map(rec):
     st.session_state.page = PAGE_MAP
 
 
-def store_photo(slot, key):
-    upload = st.session_state.get(key)
-    if upload is not None:
-        st.session_state.wiz["photos"][slot] = shrink_photo(upload.getvalue())
-        st.session_state.wiz["stamped"].pop(slot, None)
-        st.session_state.up_nonce = {**st.session_state.up_nonce, slot: st.session_state.up_nonce[slot] + 1}
+def picked_meta(value):
+    # Capture time and GPS read on the phone (the resized copy carries no EXIF)
+    taken = None
+    if isinstance(value.get("taken"), str):
+        try:
+            taken = datetime.strptime(value["taken"].strip()[:19], "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            taken = None
+    lat, lng = value.get("lat"), value.get("lng")
+    position = None
+    if (isinstance(lat, (int, float)) and isinstance(lng, (int, float))
+            and -90 <= lat <= 90 and -180 <= lng <= 180 and (lat, lng) != (0, 0)):
+        position = (float(lat), float(lng))
+    return taken, position
+
+
+def store_picked(slot, value):
+    st.session_state.up_nonce = {**st.session_state.up_nonce, slot: st.session_state.up_nonce[slot] + 1}
+    raw = base64.b64decode(value["data"])
+    resized = bool(value.get("resized"))
+    wiz = st.session_state.wiz
+    wiz["photos"][slot] = raw if resized else shrink_photo(raw)  # not resized on the phone (e.g. HEIC): shrink here
+    wiz.setdefault("meta", {})[slot] = picked_meta(value) if resized else None  # None: read EXIF from raw
+    wiz["stamped"].pop(slot, None)
 
 
 def sync_now():
@@ -1417,8 +1440,15 @@ def page_photos(auth):
             elif rec:
                 st.caption("Current photo is kept unless you choose a new one.")
             key = f"up{slot}_{st.session_state.up_nonce[slot]}"
-            st.file_uploader("Change photo" if raw else "Take or choose photo", type=PHOTO_TYPES, key=key,
-                             max_upload_size=PHOTO_MAX_MB, on_change=store_photo, args=(slot, key))
+            picked = photo_picker(label="Change photo" if raw else "Take or choose photo", max_edge=PHOTO_MAX_EDGE,
+                                  quality=PICKER_JPEG_QUALITY, max_mb=PHOTO_MAX_MB, key=key, default=None)
+            if picked:
+                try:
+                    store_picked(slot, picked)
+                except (ValueError, KeyError, TypeError):
+                    st.error("The photo could not be received. Try again.")
+                else:
+                    st.rerun()
 
     have_both = all(wiz["photos"].get(s) for s in (1, 2))
     if not rec and not have_both:
@@ -1433,6 +1463,7 @@ def page_photos(auth):
             "method": chosen_method_stage()[0], "stage": chosen_method_stage()[1],
             "desc": st.session_state.f_desc.strip() or None,
             "raw1": wiz["photos"].get(1), "raw2": wiz["photos"].get(2), "stamp_time": datetime.now(IST),
+            "meta1": wiz.get("meta", {}).get(1), "meta2": wiz.get("meta", {}).get(2),
         }
         with st.spinner("Stamping photos and saving..."):
             ok = run_save(auth, item, rec)
@@ -2313,6 +2344,7 @@ st.set_page_config(page_title=APP_TITLE, page_icon=":material/agriculture:", lay
 st.markdown(APP_CSS, unsafe_allow_html=True)
 cookie_box = st.container(key="cookie_box")  # hidden holder for the cookie helper
 register_heif_opener()
+photo_picker = components.declare_component("photo_picker", path=str(PICKER_DIR))
 init_state()
 apply_pending_reset()
 auth = login_gate()
