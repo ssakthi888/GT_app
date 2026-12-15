@@ -1164,12 +1164,9 @@ def current_crop():
 def build_base_map(focus, can_draw, locate=True):
     location, zoom = ((focus[0], focus[1]), focus[2]) if focus else (DEFAULT_CENTER, DEFAULT_ZOOM)
     fmap = folium.Map(location=location, zoom_start=zoom, tiles=None, max_zoom=21, control_scale=True)
-    for i, (name, url, attr, native) in enumerate(BASEMAPS):
-        folium.TileLayer(url, attr=attr, name=name, max_zoom=21, max_native_zoom=native,
-                         show=i == 0).add_to(fmap)  # only the first basemap (Esri imagery) on opening
-    for name, url, attr, native in MAP_OVERLAYS:
-        folium.TileLayer(url, attr=attr, name=name, overlay=True, show=True, max_zoom=21,
-                         max_native_zoom=native).add_to(fmap)
+    for i, (name, url) in enumerate(BASEMAPS):
+        folium.TileLayer(url, attr="Map data &copy; Google", name=name, subdomains="0123", max_zoom=21,
+                         max_native_zoom=20, show=i == 0).add_to(fmap)  # only the first basemap (Google Hybrid) on opening
     if can_draw:
         fmap.get_root().header.add_child(folium.Element(MAP_DRAW_CSS))
         Draw(
@@ -1444,7 +1441,7 @@ def page_photos(auth):
             elif rec:
                 st.caption("Current photo is kept unless you choose a new one.")
             key = f"up{slot}_{st.session_state.up_nonce[slot]}"
-            picked = photo_picker(label="Change photo" if raw else "Take or choose photo", max_edge=PHOTO_MAX_EDGE,
+            picked = photo_picker(label="Retake photo" if raw else "Take photo", max_edge=PHOTO_MAX_EDGE,
                                   quality=PICKER_JPEG_QUALITY, max_mb=PHOTO_MAX_MB, key=key, default=None)
             if picked:
                 try:
