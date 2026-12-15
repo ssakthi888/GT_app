@@ -108,7 +108,9 @@
         if (file.size > args.maxMb * 1024 * 1024) throw new Error(`Photo is larger than ${args.maxMb} MB. Use the normal camera mode.`);
         blob = file;
       }
-      setStatus("Sending photo...");
+      const mb = (blob.size / 1048576).toFixed(1);
+      setStatus(`Sending ${mb} MB${resized ? "" : " (original, could not resize on phone)"}...`);
+      
       const data = await toBase64(blob);
       send("streamlit:setComponentValue", {
         value: { id: Date.now(), data, resized, name: file.name, ...meta }, dataType: "json",

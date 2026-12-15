@@ -110,6 +110,7 @@ BASEMAPS = [
     ("Google Satellite", "https://mt{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}"),
     ("Google Maps", "https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}"),
 ]
+
 COLOR_MINE = "#10b981"
 COLOR_TEAM = "#a78bfa"
 COLOR_VILLAGE = "#22d3ee"
@@ -1163,9 +1164,12 @@ def current_crop():
 def build_base_map(focus, can_draw, locate=True):
     location, zoom = ((focus[0], focus[1]), focus[2]) if focus else (DEFAULT_CENTER, DEFAULT_ZOOM)
     fmap = folium.Map(location=location, zoom_start=zoom, tiles=None, max_zoom=21, control_scale=True)
-    for name, url in BASEMAPS:
-        folium.TileLayer(url, attr="Map data &copy; Google", name=name, subdomains="0123",
-                         max_zoom=21, max_native_zoom=20).add_to(fmap)
+    for i, (name, url, attr, native) in enumerate(BASEMAPS):
+        folium.TileLayer(url, attr=attr, name=name, max_zoom=21, max_native_zoom=native,
+                         show=i == 0).add_to(fmap)  # only the first basemap (Esri imagery) on opening
+    for name, url, attr, native in MAP_OVERLAYS:
+        folium.TileLayer(url, attr=attr, name=name, overlay=True, show=True, max_zoom=21,
+                         max_native_zoom=native).add_to(fmap)
     if can_draw:
         fmap.get_root().header.add_child(folium.Element(MAP_DRAW_CSS))
         Draw(
