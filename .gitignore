@@ -4,3 +4,7 @@
 *Setup.txt
 .venv/
 __pycache__/
+
+# Local Netlify folder
+.netlify
+.vscode
